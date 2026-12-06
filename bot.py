@@ -1,8 +1,8 @@
-"""AI 914 — Telegram-бот: чат с ИИ, домашка по фото, картинки, презентации/документы,
-файлы, поиск приложений, память. Нейросети — через Groq (бесплатный тариф)."""
+"""AI 914 — Telegram-бот: чат с ИИ и выбором модели, домашка, фото, файлы, тексты, картинки,
+презентации/документы/таблицы, поиск игр и приложений, память, личный кабинет, лимиты, админ-панель.
+Нейросети — через Groq (бесплатно); ChatGPT/Claude/Gemini — по желанию через OpenRouter."""
 import asyncio
 import base64
-import hashlib
 import html
 import json
 import logging
@@ -10,7 +10,8 @@ import os
 import random
 import re
 import sqlite3
-from datetime import date
+import time
+from datetime import date, datetime, timedelta, timezone
 from urllib.parse import quote
 
 import aiohttp
@@ -38,50 +39,105 @@ log = logging.getLogger("ai914")
 # ====================== НАСТРОЙКИ ======================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 GROQ_KEY = os.getenv("GROQ_API_KEY", "")
+OPENROUTER_KEY = os.getenv("OPENROUTER_API_KEY", "")  # необязательно: даёт ChatGPT, Claude, Gemini
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()}
-DAILY_LIMIT = int(os.getenv("DAILY_LIMIT", "60"))       # запросов на человека в сутки
+DAILY_LIMIT = int(os.getenv("DAILY_LIMIT", "60"))        # запросов на человека в сутки
+TZ_HOURS = int(os.getenv("TZ_HOURS", "3"))               # сутки считаются по этому часовому поясу (3 = Москва)
+COOLDOWN = float(os.getenv("COOLDOWN", "1.5"))           # антиспам: пауза между сообщениями, сек
+MAX_CONCURRENT = int(os.getenv("MAX_CONCURRENT", "4"))   # одновременных запросов к нейросетям
+HISTORY_N = int(os.getenv("HISTORY_N", "12"))            # сколько прошлых сообщений помнит диалог
 DB_PATH = os.getenv("DB_PATH", "ai914.db")
-FILE_CHARS = int(os.getenv("FILE_CHARS", "12000"))      # сколько текста файла уходит в модель за раз
-VISION_MODEL = os.getenv("VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct")
+FILE_CHARS = int(os.getenv("FILE_CHARS", "12000"))
+VISION_MODEL = os.getenv("VISION_MODEL", "")
 FAST_MODEL = os.getenv("FAST_MODEL", "llama-3.1-8b-instant")
 STT_MODEL = os.getenv("STT_MODEL", "whisper-large-v3-turbo")
 IMAGE_URL = os.getenv(
     "IMAGE_URL",
     "https://image.pollinations.ai/prompt/{prompt}?width=1024&height=1024&nologo=true&seed={seed}")
-WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").rstrip("/")  # если задан — работаем через webhook
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").rstrip("/")
 PORT = int(os.getenv("PORT", "0"))
-LOGO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "logo.jpg")
+BASE = os.path.dirname(os.path.abspath(__file__))
+BANNER = next((p for p in (os.path.join(BASE, "assets", n) for n in ("banner.jpg", "logo.jpg"))
+               if os.path.exists(p)), "")
 
-# ключ -> (id модели в Groq, название). Недоступные при запуске автоматически скрываются.
-MODELS = {
-    "llama": ("llama-3.3-70b-versatile", "Llama 3.3 70B"),
-    "gptoss": ("openai/gpt-oss-120b", "GPT-OSS 120B (OpenAI)"),
-    "qwen": ("qwen/qwen3-32b", "Qwen3 32B"),
-    "llama4": ("meta-llama/llama-4-maverick-17b-128e-instruct", "Llama 4 Maverick"),
-    "deepseek": ("deepseek-r1-distill-llama-70b", "DeepSeek R1 (distill)"),
-    "fast": ("llama-3.1-8b-instant", "Llama 3.1 8B (быстрая)"),
-}
+# ключ -> (провайдер, id модели, название). Недоступные автоматически скрываются при запуске.
+MODELS: dict[str, tuple[str, str, str]] = {}
+if OPENROUTER_KEY:
+    MODELS.update({
+        "chatgpt": ("openrouter", "openai/gpt-4o-mini", "ChatGPT"),
+        "claude": ("openrouter", "anthropic/claude-3.5-haiku", "Claude"),
+        "gemini": ("openrouter", "google/gemini-2.5-flash", "Gemini"),
+        "deepseek_or": ("openrouter", "deepseek/deepseek-chat", "DeepSeek V3"),
+    })
+MODELS.update({
+    "llama": ("groq", "llama-3.3-70b-versatile", "Llama 3.3 70B"),
+    "gptoss": ("groq", "openai/gpt-oss-120b", "GPT-OSS 120B"),
+    "qwen": ("groq", "qwen/qwen3-32b", "Qwen3 32B"),
+    "llama4": ("groq", "meta-llama/llama-4-maverick-17b-128e-instruct", "Llama 4 Maverick"),
+    "deepseek": ("groq", "deepseek-r1-distill-llama-70b", "DeepSeek R1"),
+    "fast": ("groq", "llama-3.1-8b-instant", "Llama 3.1 8B ⚡"),
+})
+# новые модели без правки кода: EXTRA_MODELS="ключ|провайдер|id|Название;ключ2|..."
+for item in filter(None, os.getenv("EXTRA_MODELS", "").split(";")):
+    parts = item.split("|")
+    if len(parts) == 4:
+        MODELS[parts[0].strip()] = (parts[1].strip(), parts[2].strip(), parts[3].strip())
 AVAILABLE = dict(MODELS)
-PLAN_LIMITS = {"free": DAILY_LIMIT}  # задел под подписку: позже добавить "pro": 1000 и т.д.
+DEFAULT_MODEL = "llama"
+VISION_CANDIDATES = [m for m in (
+    VISION_MODEL, "meta-llama/llama-4-scout-17b-16e-instruct",
+    "meta-llama/llama-4-maverick-17b-128e-instruct", "meta-models/muse-spark-open",
+    "qwen/qwen3.8-27b") if m]
+VISION_LIST = list(VISION_CANDIDATES)
+PLAN_LIMITS = {"free": DAILY_LIMIT}  # задел под подписку: позже добавить "pro": 1000
+RATE: dict[str, dict] = {}           # последние заголовки лимитов Groq (для админа)
+
+# ====================== ВРЕМЯ ======================
+TZ = timezone(timedelta(hours=TZ_HOURS))
+
+
+def now() -> datetime:
+    return datetime.now(TZ)
+
+
+def today() -> str:
+    return now().date().isoformat()
+
+
+def reset_in() -> str:
+    nxt = (now() + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    s = int((nxt - now()).total_seconds())
+    return f"{s // 3600} ч {(s % 3600) // 60} мин"
+
 
 # ====================== БАЗА ДАННЫХ ======================
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.executescript("""
-CREATE TABLE IF NOT EXISTS users(
-  id INTEGER PRIMARY KEY, name TEXT, model TEXT DEFAULT 'llama', style TEXT DEFAULT 'normal',
-  lang TEXT DEFAULT 'ru', plan TEXT DEFAULT 'free', mode TEXT DEFAULT 'chat', mem_on INTEGER DEFAULT 1,
-  day TEXT DEFAULT '', used INTEGER DEFAULT 0, file_name TEXT DEFAULT '', file_text TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT);
 CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, role TEXT, content TEXT);
 CREATE INDEX IF NOT EXISTS h_uid ON history(uid);
 CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, fact TEXT);
+CREATE TABLE IF NOT EXISTS stats(day TEXT, kind TEXT, n INTEGER DEFAULT 0, PRIMARY KEY(day, kind));
 """)
+USER_COLS = {
+    "model": "TEXT DEFAULT 'llama'", "style": "TEXT DEFAULT 'normal'", "lang": "TEXT DEFAULT 'ru'",
+    "plan": "TEXT DEFAULT 'free'", "mode": "TEXT DEFAULT 'chat'", "mem_on": "INTEGER DEFAULT 1",
+    "day": "TEXT DEFAULT ''", "used": "INTEGER DEFAULT 0", "total": "INTEGER DEFAULT 0",
+    "file_name": "TEXT DEFAULT ''", "file_text": "TEXT DEFAULT ''", "last_text": "TEXT DEFAULT ''",
+    "subject": "TEXT DEFAULT ''", "notify": "INTEGER DEFAULT 0", "joined": "TEXT DEFAULT ''",
+}
+_have = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
+for _c, _t in USER_COLS.items():
+    if _c not in _have:
+        db.execute(f"ALTER TABLE users ADD COLUMN {_c} {_t}")
+db.commit()
 
 
 def get_user(uid: int, name: str = "") -> sqlite3.Row:
     row = db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
     if not row:
-        db.execute("INSERT INTO users(id,name) VALUES(?,?)", (uid, name))
+        db.execute("INSERT INTO users(id,name,joined) VALUES(?,?,?)", (uid, name, today()))
         db.commit()
         row = db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
     return row
@@ -99,45 +155,100 @@ def set_mode(uid: int, mode: str):
     set_user(uid, mode=mode)
 
 
-def take_quota(uid: int) -> bool:
-    if uid in ADMIN_IDS:
-        return True
-    u, today = get_user(uid), date.today().isoformat()
-    used = u["used"] if u["day"] == today else 0
-    if used >= PLAN_LIMITS.get(u["plan"], DAILY_LIMIT):
-        return False
-    set_user(uid, day=today, used=used + 1)
-    return True
+def track(kind: str):
+    db.execute("INSERT INTO stats(day,kind,n) VALUES(?,?,1) ON CONFLICT(day,kind) DO UPDATE SET n=n+1",
+               (today(), kind))
+    db.commit()
 
 
 def add_hist(uid: int, role: str, content: str):
     db.execute("INSERT INTO history(uid,role,content) VALUES(?,?,?)", (uid, role, content[:6000]))
     db.execute("DELETE FROM history WHERE uid=? AND id NOT IN "
-               "(SELECT id FROM history WHERE uid=? ORDER BY id DESC LIMIT 16)", (uid, uid))
+               "(SELECT id FROM history WHERE uid=? ORDER BY id DESC LIMIT 30)", (uid, uid))
     db.commit()
 
 
-def get_hist(uid: int, n: int = 10) -> list[dict]:
-    rows = db.execute("SELECT role,content FROM history WHERE uid=? ORDER BY id DESC LIMIT ?", (uid, n)).fetchall()
+def get_hist(uid: int, n: int | None = None) -> list[dict]:
+    rows = db.execute("SELECT role,content FROM history WHERE uid=? ORDER BY id DESC LIMIT ?",
+                      (uid, n or HISTORY_N)).fetchall()
     return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
 
 
-def get_facts(uid: int) -> list[str]:
-    return [r["fact"] for r in db.execute("SELECT fact FROM memories WHERE uid=? ORDER BY id", (uid,))]
+def get_facts(uid: int) -> list[sqlite3.Row]:
+    return db.execute("SELECT id,fact FROM memories WHERE uid=? ORDER BY id", (uid,)).fetchall()
 
 
-# ====================== GROQ ======================
+def add_fact(uid: int, fact: str):
+    if fact.lower() in {r["fact"].lower() for r in get_facts(uid)}:
+        return
+    db.execute("INSERT INTO memories(uid,fact) VALUES(?,?)", (uid, fact[:200]))
+    db.execute("DELETE FROM memories WHERE uid=? AND id NOT IN "
+               "(SELECT id FROM memories WHERE uid=? ORDER BY id DESC LIMIT 40)", (uid, uid))
+    db.commit()
+
+
+# ====================== ЛИМИТЫ ======================
+def is_admin(uid: int) -> bool:
+    return uid in ADMIN_IDS
+
+
+def limit_for(u) -> int:
+    return PLAN_LIMITS.get(u["plan"], DAILY_LIMIT)
+
+
+def used_today(u) -> int:
+    return u["used"] if u["day"] == today() else 0
+
+
+def remaining(u) -> int:
+    return max(0, limit_for(u) - used_today(u))
+
+
+def take_quota(uid: int, kind: str = "chat") -> bool:
+    u = get_user(uid)
+    if is_admin(uid):
+        set_user(uid, total=u["total"] + 1)
+    else:
+        used = used_today(u)
+        if used >= limit_for(u):
+            set_user(uid, notify=1)  # напишем, когда лимит восстановится
+            return False
+        set_user(uid, day=today(), used=used + 1, total=u["total"] + 1)
+    track(kind)
+    return True
+
+
+def limit_text() -> str:
+    return (f"😴 <b>Лимит на сегодня исчерпан</b> ({DAILY_LIMIT} запросов).\n"
+            f"⏳ Восстановится через <b>{reset_in()}</b>, и я напишу тебе об этом.")
+
+
+LAST_MSG: dict[int, float] = {}
+
+
+def flood(uid: int) -> bool:
+    if is_admin(uid):
+        return False
+    t = time.monotonic()
+    if t - LAST_MSG.get(uid, 0) < COOLDOWN:
+        return True
+    LAST_MSG[uid] = t
+    return False
+
+
+# ====================== НЕЙРОСЕТИ ======================
 class LLMError(Exception):
-    def __init__(self, user_msg: str):
+    def __init__(self, user_msg: str, kind: str = "other"):
         super().__init__(user_msg)
-        self.user_msg = user_msg
+        self.user_msg, self.kind = user_msg, kind
 
 
-class Groq:
-    base = "https://api.groq.com/openai/v1"
+LLM_SEM = asyncio.Semaphore(MAX_CONCURRENT)
 
-    def __init__(self, key: str, session: aiohttp.ClientSession):
-        self.s = session
+
+class LLM:
+    def __init__(self, name: str, base: str, key: str, session: aiohttp.ClientSession):
+        self.name, self.base, self.s = name, base, session
         self.h = {"Authorization": f"Bearer {key}"}
 
     async def models(self) -> set[str]:
@@ -146,30 +257,46 @@ class Groq:
 
     async def chat(self, model: str, messages: list, temperature: float = 0.6,
                    max_tokens: int = 2048, json_mode: bool = False) -> str:
-        payload = {"model": model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
+        base = {"model": model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
+        extra: dict = {}
         if json_mode:
-            payload["response_format"] = {"type": "json_object"}
-        for attempt in range(2):
-            async with self.s.post(f"{self.base}/chat/completions", json=payload, headers=self.h) as r:
-                if r.status == 200:
-                    data = await r.json()
-                    return H.strip_think(data["choices"][0]["message"].get("content") or "")
-                body = (await r.text())[:400]
-                log.warning("Groq %s: %s", r.status, body)
-                if r.status == 429:
-                    try:
-                        wait = float(r.headers.get("retry-after", "3"))
-                    except ValueError:
-                        wait = 3
-                    if attempt == 0 and wait <= 8:
-                        await asyncio.sleep(wait + 0.5)
-                        continue
-                    raise LLMError("⏳ ИИ сейчас перегружен (лимиты бесплатного API). Попробуй через минуту.")
-                if r.status == 413:
-                    raise LLMError("📏 Слишком большой запрос. Попробуй короче или другой файл.")
-                if r.status in (400, 404) and "model" in body.lower():
-                    raise LLMError("🤖 Эта модель сейчас недоступна. Выбери другую в ⚙️ Настройках.")
-                raise LLMError("⚠️ Ошибка нейросети. Попробуй ещё раз чуть позже.")
+            extra["response_format"] = {"type": "json_object"}
+        if self.name == "groq":
+            if "gpt-oss" in model:
+                extra["reasoning_effort"] = "low"
+            elif "qwen3" in model or "deepseek-r1" in model:
+                extra["reasoning_format"] = "hidden"
+        payload = {**base, **extra}
+        for attempt in range(3):
+            async with LLM_SEM:
+                async with self.s.post(f"{self.base}/chat/completions", json=payload, headers=self.h) as r:
+                    status, body = r.status, None
+                    if status == 200:
+                        data = await r.json()
+                        RATE[self.name] = {k: v for k, v in r.headers.items() if k.lower().startswith("x-ratelimit")}
+                        return H.strip_think(data["choices"][0]["message"].get("content") or "")
+                    body = (await r.text())[:400]
+                    retry_after = r.headers.get("retry-after", "3")
+            log.warning("%s %s: %s", self.name, status, body)
+            if status == 429:
+                try:
+                    wait = float(retry_after)
+                except ValueError:
+                    wait = 3
+                if attempt < 2 and wait <= 8:
+                    await asyncio.sleep(wait + 0.5)
+                    continue
+                raise LLMError("⏳ ИИ сейчас перегружен (лимиты API). Попробуй через минуту.", "rate")
+            if status == 413:
+                raise LLMError("📏 Слишком большой запрос. Попробуй короче или другой файл.", "toolarge")
+            if status == 400 and extra and "model" not in body.lower()[:120]:
+                payload, extra = base, {}  # часть параметров модель не поддерживает — пробуем без них
+                continue
+            if status in (400, 404) and "model" in body.lower():
+                raise LLMError("🤖 Эта модель сейчас недоступна. Выбери другую.", "model")
+            if status in (401, 403):
+                raise LLMError("🔑 Проблема с ключом API. Сообщи администратору.", "auth")
+            raise LLMError("⚠️ Ошибка нейросети. Попробуй ещё раз чуть позже.")
         raise LLMError("⚠️ Ошибка нейросети.")
 
     async def transcribe(self, audio: bytes) -> str:
@@ -183,202 +310,83 @@ class Groq:
             return ((await r.json()).get("text") or "").strip()
 
 
-groq: Groq
+PROV: dict[str, LLM] = {}
 http: aiohttp.ClientSession
-_bg: set = set()
 
 
-def spawn(coro):
-    t = asyncio.create_task(coro)
-    _bg.add(t)
-    t.add_done_callback(_bg.discard)
+def groq() -> LLM:
+    return PROV["groq"]
 
 
-async def refresh_models():
-    """Оставляем только модели, которые реально есть в Groq сейчас."""
-    global AVAILABLE
-    try:
-        ids = await groq.models()
-    except Exception:
-        log.exception("Не удалось получить список моделей Groq — оставляю как есть")
-        return
-    found = {k: v for k, v in MODELS.items() if v[0] in ids}
-    if not found:
-        skip = ("whisper", "guard", "tts", "orpheus", "prompt-guard", "compound")
-        auto = next((i for i in sorted(ids) if not any(s in i for s in skip)), None)
-        found = {"auto": (auto, auto)} if auto else dict(MODELS)
-    AVAILABLE = found
-    log.info("Модели: %s", [v[0] for v in AVAILABLE.values()])
-    for need in (VISION_MODEL, FAST_MODEL):
-        if need not in ids:
-            log.warning("Модель %s не найдена в Groq — поменяй её в переменных окружения", need)
+async def refresh_models() -> str:
+    """Проверка доступности моделей: оставляем только реально существующие."""
+    global AVAILABLE, VISION_LIST
+    ids: dict[str, set] = {}
+    for name, prov in PROV.items():
+        try:
+            ids[name] = await prov.models()
+        except Exception:
+            log.exception("Список моделей %s не получен", name)
+    found = {k: v for k, v in MODELS.items() if v[0] not in ids or v[1] in ids[v[0]]}
+    if not any(v[0] == "groq" for v in found.values()) and ids.get("groq"):
+        skip = ("whisper", "guard", "tts", "orpheus", "compound")
+        auto = next((i for i in sorted(ids["groq"]) if not any(s in i for s in skip)), None)
+        if auto:
+            found["auto"] = ("groq", auto, auto)
+    if found:
+        AVAILABLE = found
+    if ids.get("groq"):
+        vis = [m for m in VISION_CANDIDATES if m in ids["groq"]]
+        VISION_LIST = vis or VISION_LIST
+    log.info("Модели: %s | vision: %s", [v[1] for v in AVAILABLE.values()], VISION_LIST)
+    return "\n".join(f"• {v[2]} — {v[1]}" for v in AVAILABLE.values())
+
+
+def pick_model(u) -> tuple[str, str, str]:
+    return AVAILABLE.get(u["model"]) or AVAILABLE.get(DEFAULT_MODEL) or next(iter(AVAILABLE.values()))
+
+
+async def ask(u, messages: list, **kw) -> str:
+    prov, model_id, _ = pick_model(u)
+    return await PROV[prov].chat(model_id, messages, **kw)
 
 
 # ====================== ПРОМПТЫ ======================
-HW_SYSTEM = ("Ты — терпеливый репетитор. Математика, физика, химия, русский и английский. "
-             "Решай по шагам: 1) что дано и что найти, 2) решение с пояснениями, 3) ответ. "
-             "Если пользователь прислал свой ответ — проверь, найди ошибки и объясни. "
+SUBJECTS = ["Математика", "Алгебра", "Геометрия", "Физика", "Химия", "Биология", "История",
+            "География", "Русский язык", "Английский язык", "Сочинение", "Подготовка к контрольной"]
+
+HW_SYSTEM = ("Ты — терпеливый репетитор для школьников и студентов (математика, алгебра, геометрия, физика, "
+             "химия, биология, история, география, русский и английский, сочинения). Решай по шагам: "
+             "1) что дано и что найти, 2) решение с пояснениями и объяснением формул, 3) ответ. "
+             "Если пользователь прислал свой ответ — проверь, найди ошибки и объясни. Для подготовки к "
+             "контрольной — коротко повтори теорию и дай тренировочные задания. "
              "Формулы пиши обычным текстом (x^2, √, дроби через /), без LaTeX.")
+
+TEXT_KINDS = {
+    "post": ("📝 Пост", "Напиши тему и площадку (Telegram, Instagram, VK…) — сделаю готовый пост.",
+             "Ты копирайтер. Пиши цепляющие посты для соцсетей, с эмодзи и хэштегами, готовые к публикации."),
+    "desc": ("🛍 Описание", "Напиши, что описать (товар, услугу, канал, профиль) и для кого.",
+             "Ты копирайтер. Пиши привлекательные, честные описания без воды."),
+    "script": ("🎬 Сценарий", "Напиши идею: формат (ролик, сценка, подкаст), длительность и тон.",
+               "Ты сценарист. Пиши сценарии с репликами, ремарками и структурой по сценам."),
+    "essay": ("📖 Сочинение", "Напиши тему, класс и примерный объём.",
+              "Ты учитель литературы. Пиши сочинения с планом, тезисами, аргументами и выводом."),
+    "translate": ("🌐 Перевод", "Пришли текст и укажи язык. Без уточнения: с русского на английский, "
+                                 "с других — на русский.",
+                  "Ты профессиональный переводчик. Переводи точно, сохраняя стиль. Выводи только перевод."),
+    "fix": ("✏️ Исправить ошибки", "Пришли текст — исправлю орфографию, пунктуацию и стиль.",
+            "Ты редактор. Исправь ошибки и улучшь читаемость, не меняя смысл. Сначала выведи исправленный "
+            "текст, затем коротко перечисли главные правки."),
+    "ideas": ("💡 Идеи", "Напиши, для чего нужны идеи (название, подарок, бизнес, тема).",
+              "Ты генератор идей. Дай 10 разнообразных идей с короткими пояснениями."),
+    "simple": ("🧒 Объясни просто", "Напиши тему или вставь сложный текст — объясню простыми словами.",
+               "Ты объясняешь сложное простыми словами, с примерами из жизни и без жаргона."),
+}
 
 MEM_PROMPT = ("Из сообщения пользователя вытащи устойчивые факты о нём, полезные для будущих разговоров "
               "(имя, город, профессия, учёба, интересы, предпочтения). Не сохраняй здоровье, деньги, пароли, "
               "номера документов, политику, религию, интимное и разовые просьбы. "
               'Верни JSON: {"facts": ["коротко, от третьего лица"]} или {"facts": []}.')
-
-
-def pick_model(u) -> tuple[str, str]:
-    return AVAILABLE.get(u["model"]) or next(iter(AVAILABLE.values()))
-
-
-def build_system(u, title: str, extra: str = "") -> str:
-    style = {"short": "Отвечай кратко.", "normal": "Отвечай ясно и по делу.",
-             "long": "Отвечай подробно, с примерами."}[u["style"]]
-    lang = ("Отвечай на русском, если пользователь не пишет на другом языке."
-            if u["lang"] == "ru" else "Reply in English unless the user writes in another language.")
-    s = (f"Ты — AI 914, дружелюбный ИИ-ассистент в Telegram. {style} {lang} "
-         "Форматируй простым Markdown: **жирный**, списки, ```код```. Без таблиц и LaTeX. "
-         f"Если спросят, какая ты модель, скажи: работаю на {title}; не выдавай себя за другую модель.")
-    if extra:
-        s += " " + extra
-    facts = get_facts(u["id"]) if u["mem_on"] else []
-    if facts:
-        s += "\nЧто известно о пользователе (используй только если уместно):\n- " + "\n- ".join(facts)
-    return s
-
-
-# ====================== ОТПРАВКА ======================
-async def send_long(message: Message, text: str, **kw):
-    for part in H.split_text(text):
-        try:
-            await message.answer(H.md_to_html(part), disable_web_page_preview=True, **kw)
-        except Exception:  # сломанная разметка — шлём как есть
-            await message.answer(part, parse_mode=None, **kw)
-        kw.pop("reply_markup", None)
-
-
-def btn(text: str, data: str) -> InlineKeyboardButton:
-    return InlineKeyboardButton(text=text, callback_data=data)
-
-
-HOME = [btn("🏠 Меню", "m:home")]
-
-
-def menu_kb() -> InlineKeyboardMarkup:
-    rows = [
-        [btn("💬 Чат с ИИ", "m:chat"), btn("🎨 Генерация картинок", "m:img")],
-        [btn("📊 Презентации и документы", "m:docs"), btn("📁 Файлы и анализ", "m:files")],
-        [btn("🔍 Поиск приложений", "m:apps"), btn("🧠 Память", "m:mem")],
-        [btn("📚 Домашка по фото", "m:hw"), btn("⚙️ Настройки", "m:set")],
-        [btn("👑 Подписка", "m:sub")],
-    ]
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-WELCOME = ("<b>Добро пожаловать в AI 914!</b> 👋\n\n"
-           "Твой персональный ИИ-ассистент с памятью, генерацией и многими полезными функциями.\n\n"
-           "Выбери, что хочешь сделать:")
-_logo_id: str | None = None
-
-
-async def send_welcome(message: Message):
-    global _logo_id
-    try:
-        if _logo_id:
-            await message.answer_photo(_logo_id, caption=WELCOME, reply_markup=menu_kb())
-        elif os.path.exists(LOGO):
-            m = await message.answer_photo(FSInputFile(LOGO), caption=WELCOME, reply_markup=menu_kb())
-            _logo_id = m.photo[-1].file_id
-        else:
-            await message.answer(WELCOME, reply_markup=menu_kb())
-    except Exception:
-        log.exception("welcome")
-        await message.answer(WELCOME, reply_markup=menu_kb())
-
-
-async def show(cq: CallbackQuery, text: str, kb: InlineKeyboardMarkup | None = None):
-    """Редактирует текстовое сообщение, а если нельзя (фото) — шлёт новое."""
-    try:
-        await cq.message.edit_text(text, reply_markup=kb)
-    except Exception:
-        await cq.message.answer(text, reply_markup=kb)
-
-
-async def send_view(message: Message, view: tuple):
-    await message.answer(view[0], reply_markup=view[1])
-
-
-def limit_text() -> str:
-    return (f"😴 На сегодня лимит исчерпан ({DAILY_LIMIT} запросов). Он обнулится завтра. "
-            "Подписка с большими лимитами появится позже.")
-
-
-# ====================== ФУНКЦИИ ======================
-async def extract_memory(uid: int, text: str):
-    try:
-        out = await groq.chat(FAST_MODEL, [{"role": "system", "content": MEM_PROMPT},
-                                           {"role": "user", "content": text}],
-                              temperature=0, max_tokens=200, json_mode=True)
-        facts = [f.strip() for f in H.parse_json(out).get("facts", []) if isinstance(f, str)]
-        have = {f.lower() for f in get_facts(uid)}
-        for f in facts:
-            if 3 < len(f) <= 140 and f.lower() not in have:
-                db.execute("INSERT INTO memories(uid,fact) VALUES(?,?)", (uid, f))
-        db.execute("DELETE FROM memories WHERE uid=? AND id NOT IN "
-                   "(SELECT id FROM memories WHERE uid=? ORDER BY id DESC LIMIT 40)", (uid, uid))
-        db.commit()
-    except Exception:
-        log.debug("memory extraction failed", exc_info=True)
-
-
-async def do_chat(message: Message, u, text: str, extra: str = ""):
-    uid = u["id"]
-    if not take_quota(uid):
-        return await message.answer(limit_text())
-    model_id, title = pick_model(u)
-    msgs = [{"role": "system", "content": build_system(u, title, extra)}, *get_hist(uid),
-            {"role": "user", "content": text}]
-    async with ChatActionSender.typing(bot=message.bot, chat_id=message.chat.id):
-        ans = await groq.chat(model_id, msgs)
-    if not ans:
-        return await message.answer("🤔 Получился пустой ответ. Попробуй переформулировать.")
-    add_hist(uid, "user", text)
-    add_hist(uid, "assistant", ans)
-    await send_long(message, ans)
-    if u["mem_on"] and u["mode"] == "chat" and len(text) >= 15:
-        spawn(extract_memory(uid, text))
-
-
-async def do_vision(message: Message, u, image_b64: str, prompt: str, extra: str):
-    uid = u["id"]
-    if not take_quota(uid):
-        return await message.answer(limit_text())
-    _, title = pick_model(u)
-    instruction = build_system(u, title, extra)
-    content = [{"type": "text", "text": f"{instruction}\n\nЗадание: {prompt}"},
-               {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}}]
-    async with ChatActionSender.typing(bot=message.bot, chat_id=message.chat.id):
-        ans = await groq.chat(VISION_MODEL, [{"role": "user", "content": content}], max_tokens=2048)
-    add_hist(uid, "user", f"[фото] {prompt}")
-    add_hist(uid, "assistant", ans)
-    await send_long(message, ans or "Не получилось разобрать фото. Пришли его чётче.")
-
-
-async def do_image(message: Message, u, prompt: str):
-    if not take_quota(u["id"]):
-        return await message.answer(limit_text())
-    async with ChatActionSender.upload_photo(bot=message.bot, chat_id=message.chat.id):
-        en = await groq.chat(FAST_MODEL, [
-            {"role": "system", "content": "Rewrite the user's idea as a vivid English prompt for an image "
-                                          "generator, max 60 words. Output only the prompt."},
-            {"role": "user", "content": prompt}], max_tokens=150)
-        url = IMAGE_URL.format(prompt=quote(en or prompt), seed=random.randint(1, 10**6))
-        async with http.get(url, timeout=aiohttp.ClientTimeout(total=120)) as r:
-            data = await r.read()
-            ok = r.status == 200 and r.headers.get("content-type", "").startswith("image")
-    if not ok:
-        return await message.answer("🎨 Сервис картинок сейчас не отвечает. Попробуй ещё раз через минуту.")
-    await message.answer_photo(BufferedInputFile(data, "ai914.jpg"), caption="✨ Готово! Напиши ещё идею.")
-
 
 DOC_PROMPTS = {
     "ppt": ('Составь презентацию по теме пользователя. Верни JSON: {"title": "...", "subtitle": "...", '
@@ -388,34 +396,364 @@ DOC_PROMPTS = {
     "word": ('Напиши структурированный документ по теме пользователя. Верни JSON: {"title": "...", '
              '"sections": [{"heading": "...", "paragraphs": ["..."], "bullets": ["..."]}]}. '
              "4–7 разделов, содержательно. Язык — как у пользователя."),
+    "xlsx": ('Создай таблицу по запросу пользователя. Верни JSON: {"title": "...", "sheets": [{"name": "...", '
+             '"headers": ["..."], "rows": [["...", 1]]}]}. Числа — числами, до 40 строк, '
+             "до 5 листов. Язык — как у пользователя."),
 }
+DOC_META = {"ppt": ("Презентация", H.build_pptx, "pptx"), "word": ("Документ", H.build_docx, "docx"),
+            "xlsx": ("Таблица", H.build_xlsx, "xlsx")}
 
 
-async def do_doc(message: Message, u, topic: str, kind: str):
-    if not take_quota(u["id"]):
+def build_system(u, extra: str = "") -> str:
+    style = {"short": "Отвечай кратко.", "normal": "Отвечай ясно и по делу.",
+             "long": "Отвечай подробно, с примерами."}.get(u["style"], "")
+    lang = ("Отвечай на русском, если пользователь не пишет на другом языке."
+            if u["lang"] == "ru" else "Reply in English unless the user writes in another language.")
+    title = pick_model(u)[2]
+    s = (f"Ты — AI 914, дружелюбный ИИ-ассистент в Telegram. {style} {lang} "
+         "Форматируй простым Markdown: **жирный**, списки, ```код```. Без таблиц и LaTeX. "
+         f"Если спросят, какая ты модель, скажи: работаю на {title}; не выдавай себя за другую модель.")
+    if extra:
+        s += " " + extra
+    facts = get_facts(u["id"]) if u["mem_on"] else []
+    if facts:
+        s += "\nЧто известно о пользователе (используй только если уместно):\n- " + "\n- ".join(f["fact"] for f in facts)
+    return s
+
+
+# ====================== ОТПРАВКА И КНОПКИ ======================
+def btn(text: str, data: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text=text, callback_data=data)
+
+
+def kb(*rows) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[list(r) for r in rows])
+
+
+HOME = btn("🏠 Меню", "m:home")
+CANCEL_KB = kb([btn("❌ Отмена", "x:cancel")])
+
+
+def after_kb(mode: str) -> InlineKeyboardMarkup:
+    rows = [[btn("🔁 Повторить", "x:again"), HOME]]
+    if mode == "files":
+        rows.insert(0, [btn("📄 Скачать в Word", "f:docx")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def send_long(message: Message, text: str, reply_markup=None):
+    parts = H.split_text(text)
+    for i, part in enumerate(parts):
+        markup = reply_markup if i == len(parts) - 1 else None
+        try:
+            await message.answer(H.md_to_html(part), disable_web_page_preview=True, reply_markup=markup)
+        except Exception:  # сломанная разметка — шлём как есть
+            await message.answer(part, parse_mode=None, reply_markup=markup)
+
+
+async def show(cq: CallbackQuery, view: tuple):
+    """Редактирует текстовое сообщение, а если нельзя (фото) — шлёт новое."""
+    try:
+        await cq.message.edit_text(view[0], reply_markup=view[1])
+    except Exception:
+        await cq.message.answer(view[0], reply_markup=view[1])
+
+
+async def quiet(coro):
+    try:
+        await coro
+    except Exception:
+        pass
+
+
+WELCOME = ("<b>Добро пожаловать в AI 914!</b> 👋\n\n"
+           "Твой персональный ИИ-ассистент с памятью, генерацией и многими полезными функциями.\n\n"
+           "Выбери, что хочешь сделать:")
+_banner_id: str | None = None
+
+
+def menu_kb() -> InlineKeyboardMarkup:
+    return kb(
+        [btn("💬 Чат с ИИ", "m:chat"), btn("🎨 Картинки", "m:img")],
+        [btn("📚 Домашка", "m:hw"), btn("📁 Файлы и анализ", "m:files")],
+        [btn("📊 Презентации и документы", "m:docs")],
+        [btn("✍️ Тексты и идеи", "m:texts"), btn("🔍 Игры и приложения", "m:apps")],
+        [btn("🧠 Память", "m:mem"), btn("👤 Профиль", "m:prof")],
+        [btn("⚙️ Настройки", "m:set"), btn("👑 Подписка", "m:sub")])
+
+
+async def send_welcome(message: Message):
+    global _banner_id
+    try:
+        if _banner_id:
+            await message.answer_photo(_banner_id, caption=WELCOME, reply_markup=menu_kb())
+        elif BANNER:
+            m = await message.answer_photo(FSInputFile(BANNER), caption=WELCOME, reply_markup=menu_kb())
+            _banner_id = m.photo[-1].file_id
+        else:
+            await message.answer(WELCOME, reply_markup=menu_kb())
+    except Exception:
+        log.exception("welcome")
+        await message.answer(WELCOME, reply_markup=menu_kb())
+
+
+# ---------- экраны ----------
+def chat_view(u) -> tuple:
+    cur = pick_model(u)
+    text = (f"💬 <b>Чат с ИИ</b>\n🤖 Сейчас отвечает: <b>{html.escape(cur[2])}</b>\n\n"
+            "Выбери нейросеть кнопками ниже или просто пиши вопрос — можно и голосовым 🎙\n"
+            "💡 «запомни: …» — сохраню это в память.")
+    cur_key = u["model"] if u["model"] in AVAILABLE else next(iter(AVAILABLE))
+    btns = [btn(("✅ " if k == cur_key else "") + v[2], f"cm:{k}") for k, v in AVAILABLE.items()]
+    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+    rows.append([btn("⚙️ Настройки", "m:set"), HOME])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def hw_view(u) -> tuple:
+    text = ("📚 <b>Помощь с домашкой</b>\nПришли <b>фото задания</b> или напиши условие. "
+            "Решу по шагам, объясню формулы, проверю твой ответ.\n"
+            f"Предмет: <b>{html.escape(u['subject'] or 'любой')}</b>")
+    btns = [btn(("✅ " if u["subject"] == s else "") + s, f"sub:{i}") for i, s in enumerate(SUBJECTS)]
+    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+    rows.append([btn("Любой предмет", "sub:-1"), HOME])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def docs_view() -> tuple:
+    return ("📊 <b>Презентации и документы</b>\nЧто создаём? Файл придёт сюда, в чат.",
+            kb([btn("📊 Презентация (.pptx)", "m:ppt")], [btn("📄 Документ (.docx)", "m:word")],
+               [btn("📈 Таблица (.xlsx)", "m:xlsx")], [HOME]))
+
+
+def texts_view() -> tuple:
+    btns = [btn(v[0], f"tx:{k}") for k, v in TEXT_KINDS.items()]
+    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)] + [[HOME]]
+    return "✍️ <b>Тексты и идеи</b>\nВыбери, что нужно написать:", InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def settings_view(u) -> tuple:
+    rows = [[btn(("✅ " if k == u["model"] else "") + v[2], f"set:model:{k}")] for k, v in AVAILABLE.items()]
+    rows.append([btn(("✅ " if u["style"] == k else "") + t, f"set:style:{k}")
+                 for k, t in (("short", "Кратко"), ("normal", "Обычно"), ("long", "Подробно"))])
+    rows.append([btn(("✅ " if u["lang"] == k else "") + t, f"set:lang:{k}")
+                 for k, t in (("ru", "🇷🇺 Русский"), ("en", "🇬🇧 English"))])
+    rows.append([btn("🧠 Память: " + ("вкл ✅" if u["mem_on"] else "выкл"), f"set:mem:{0 if u['mem_on'] else 1}")])
+    rows.append([HOME])
+    return "⚙️ <b>Настройки</b>\nМодель, стиль ответов, язык и память.", InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def limits_text(u) -> str:
+    if is_admin(u["id"]):
+        body = "♾ У тебя нет ограничений (админ)."
+    else:
+        used, lim = used_today(u), limit_for(u)
+        filled = round(10 * used / lim) if lim else 10
+        body = (f"{'🟣' * filled}{'⚫' * (10 - filled)}\n"
+                f"Использовано: <b>{used}</b> из <b>{lim}</b>\nОсталось: <b>{remaining(u)}</b>\n"
+                f"⏳ Сброс через: <b>{reset_in()}</b>")
+    return f"📊 <b>Лимиты и использование</b>\n\n{body}\n\n📈 Всего запросов: <b>{u['total']}</b>"
+
+
+def profile_view(u) -> tuple:
+    facts = len(get_facts(u["id"]))
+    style = {"short": "кратко", "normal": "обычно", "long": "подробно"}.get(u["style"], "")
+    text = (f"👤 <b>Мой профиль</b>\n\n🆔 <code>{u['id']}</code>\n📛 {html.escape(u['name'] or '—')}\n"
+            f"🎫 Тариф: <b>{'Free' if u['plan'] == 'free' else html.escape(u['plan'])}</b>\n"
+            f"🤖 Модель: <b>{html.escape(pick_model(u)[2])}</b>\n🎛 Стиль: {style} · язык: {u['lang']}\n"
+            f"🧠 Память: {'вкл' if u['mem_on'] else 'выкл'} ({facts} фактов)\n"
+            f"📅 С нами с: {u['joined'] or '—'}\n\n" + limits_text(u).split("\n\n", 1)[1])
+    return text, kb([btn("📊 Лимиты", "m:lim"), btn("📜 История", "h:show")],
+                    [btn("🧠 Память", "m:mem"), btn("⚙️ Настройки", "m:set")],
+                    [btn("💌 Обратная связь", "m:fb"), HOME])
+
+
+def hist_view(uid: int) -> tuple:
+    items = get_hist(uid, 8)
+    if not items:
+        body = "История пуста."
+    else:
+        body = "\n\n".join(("🙂 " if i["role"] == "user" else "🤖 ") + html.escape(i["content"][:160]) +
+                           ("…" if len(i["content"]) > 160 else "") for i in items)
+    return (f"📜 <b>История диалога</b> (последние сообщения)\n\n{body}",
+            kb([btn("🧹 Очистить историю", "h:clear")], [btn("👤 Профиль", "m:prof"), HOME]))
+
+
+def mem_view(uid: int) -> tuple:
+    u, facts = get_user(uid), get_facts(uid)
+    lines = [f"{i}. {html.escape(f['fact'])}" for i, f in enumerate(facts, 1)] or ["Пока ничего не запомнил."]
+    text = ("🧠 <b>Память</b>\nЗапоминаю важное о тебе, чтобы отвечать точнее. "
+            "Добавить вручную: «запомни: …».\n\n" + "\n".join(lines))
+    nums = [btn(f"🗑 {i}", f"mem:del:{f['id']}") for i, f in enumerate(facts, 1)]
+    rows = [nums[i:i + 5] for i in range(0, len(nums), 5)]
+    if facts:
+        rows.append([btn("🗑 Очистить всё", "mem:clear")])
+    rows.append([btn("Память: " + ("вкл ✅" if u["mem_on"] else "выкл"), "mem:tog"), HOME])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_view() -> tuple:
+    return ("🛠 <b>Админ-панель</b>",
+            kb([btn("📊 Статистика", "ad:stats"), btn("🔄 Проверить модели", "ad:models")],
+               [btn("📡 Лимиты API", "ad:rate"), btn("📣 Рассылка", "ad:bc")], [HOME]))
+
+
+MODE_TEXT = {
+    "img": "🎨 <b>Генерация картинок</b>\nОпиши, что нарисовать. Например: «кот-космонавт на Луне, цифровая живопись».",
+    "files": "📁 <b>Файлы и анализ</b>\nПришли файл (PDF, DOCX, XLSX, PPTX, TXT, CSV) или фото. Перескажу, найду нужное "
+             "и отвечу на вопросы. В подписи к файлу можно сразу написать вопрос.",
+    "apps": "🔍 <b>Игры и приложения</b>\nНапиши, что ищешь: «трекер привычек», «игры-головоломки», «учить английский». "
+            "Покажу варианты, дам совет и ссылку на Google Play.",
+}
+STATUS = {"chat": "💭 Думаю…", "img": "🎨 Рисую…", "doc": "📝 Собираю файл…", "vision": "👀 Смотрю на фото…",
+          "file": "📖 Читаю файл…", "apps": "🔍 Ищу…"}
+
+
+# ====================== ЗАПУСК ЗАДАЧ (отмена, защита от дублей) ======================
+TASKS: dict[int, asyncio.Task] = {}
+
+
+async def run_job(message: Message, uid: int, factory, label: str = STATUS["chat"]):
+    if uid in TASKS:
+        return await message.answer("⏳ Я ещё занят прошлым запросом. Подожди немного или нажми «Отмена».")
+    status = await message.answer(label, reply_markup=CANCEL_KB)
+    task = asyncio.create_task(factory())
+    TASKS[uid] = task
+    try:
+        await task
+    except asyncio.CancelledError:
+        if not task.cancelled():
+            raise
+        return await quiet(status.edit_text("❌ Отменено.", reply_markup=None))
+    except LLMError as e:
+        return await quiet(status.edit_text(e.user_msg, reply_markup=None))
+    except Exception:
+        log.exception("job failed")
+        return await quiet(status.edit_text("⚠️ Что-то пошло не так. Попробуй ещё раз.", reply_markup=None))
+    finally:
+        TASKS.pop(uid, None)
+    await quiet(status.delete())
+
+
+async def after_answer(message: Message, uid: int):
+    if is_admin(uid):
+        return
+    rem = remaining(get_user(uid))
+    if 0 < rem <= 3:
+        await message.answer(f"ℹ️ Осталось запросов сегодня: <b>{rem}</b>")
+    elif rem == 0:
+        await message.answer(limit_text())
+
+
+# ====================== ФУНКЦИИ ======================
+async def extract_memory(uid: int, text: str):
+    try:
+        out = await groq().chat(FAST_MODEL, [{"role": "system", "content": MEM_PROMPT},
+                                             {"role": "user", "content": text}],
+                                temperature=0, max_tokens=200, json_mode=True)
+        for f in H.parse_json(out).get("facts", []):
+            if isinstance(f, str) and 3 < len(f.strip()) <= 140:
+                add_fact(uid, f.strip())
+    except Exception:
+        log.debug("memory extraction failed", exc_info=True)
+
+
+_bg: set = set()
+
+
+def spawn(coro):
+    t = asyncio.create_task(coro)
+    _bg.add(t)
+    t.add_done_callback(_bg.discard)
+
+
+async def do_chat(message: Message, uid: int, text: str, extra: str = ""):
+    if not take_quota(uid, "chat"):
         return await message.answer(limit_text())
-    model_id, _ = pick_model(u)
+    u = get_user(uid)
+    msgs = [{"role": "system", "content": build_system(u, extra)}, *get_hist(uid), {"role": "user", "content": text}]
+    async with ChatActionSender.typing(bot=message.bot, chat_id=message.chat.id):
+        ans = await ask(u, msgs)
+    if not ans:
+        return await message.answer("🤔 Получился пустой ответ. Попробуй переформулировать.")
+    add_hist(uid, "user", text)
+    add_hist(uid, "assistant", ans)
+    await send_long(message, ans, after_kb(u["mode"]))
+    await after_answer(message, uid)
+    if u["mem_on"] and u["mode"] == "chat" and len(text) >= 15:
+        spawn(extract_memory(uid, text))
+
+
+async def do_vision(message: Message, uid: int, image_b64: str, prompt: str, extra: str):
+    if not take_quota(uid, "vision"):
+        return await message.answer(limit_text())
+    u = get_user(uid)
+    content = [{"type": "text", "text": f"{build_system(u, extra)}\n\nЗадание: {prompt}"},
+               {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}}]
+    ans, last_err = "", None
+    async with ChatActionSender.typing(bot=message.bot, chat_id=message.chat.id):
+        for model in VISION_LIST:  # если модель пропала — пробуем следующую
+            try:
+                ans = await groq().chat(model, [{"role": "user", "content": content}], max_tokens=3000)
+                break
+            except LLMError as e:
+                last_err = e
+                if e.kind != "model":
+                    raise
+    if not ans and last_err:
+        raise last_err
+    add_hist(uid, "user", f"[фото] {prompt}")
+    add_hist(uid, "assistant", ans or "")
+    await send_long(message, ans or "Не получилось разобрать фото. Пришли его чётче.", after_kb(u["mode"]))
+    await after_answer(message, uid)
+
+
+async def do_image(message: Message, uid: int, prompt: str):
+    if not take_quota(uid, "image"):
+        return await message.answer(limit_text())
+    async with ChatActionSender.upload_photo(bot=message.bot, chat_id=message.chat.id):
+        en = await groq().chat(FAST_MODEL, [
+            {"role": "system", "content": "Rewrite the user's idea as a vivid English prompt for an image "
+                                          "generator, max 60 words. Output only the prompt."},
+            {"role": "user", "content": prompt}], max_tokens=150)
+        url = IMAGE_URL.format(prompt=quote(en or prompt), seed=random.randint(1, 10**6))
+        async with http.get(url, timeout=aiohttp.ClientTimeout(total=120)) as r:
+            data = await r.read()
+            ok = r.status == 200 and r.headers.get("content-type", "").startswith("image")
+    if not ok:
+        raise LLMError("🎨 Сервис картинок сейчас не отвечает. Попробуй ещё раз через минуту.")
+    await message.answer_photo(BufferedInputFile(data, "ai914.jpg"), caption="✨ Готово! Напиши ещё идею.",
+                               reply_markup=after_kb("img"))
+    await after_answer(message, uid)
+
+
+async def do_doc(message: Message, uid: int, topic: str, kind: str):
+    if not take_quota(uid, "doc"):
+        return await message.answer(limit_text())
+    u = get_user(uid)
+    label, builder, ext = DOC_META[kind]
     async with ChatActionSender.upload_document(bot=message.bot, chat_id=message.chat.id):
-        raw = await groq.chat(model_id, [{"role": "system", "content": DOC_PROMPTS[kind]},
-                                         {"role": "user", "content": topic}],
-                              temperature=0.5, max_tokens=3500, json_mode=True)
+        raw = await ask(u, [{"role": "system", "content": DOC_PROMPTS[kind]}, {"role": "user", "content": topic}],
+                        temperature=0.5, max_tokens=3500, json_mode=True)
         try:
             data = H.parse_json(raw)
-            builder, ext = (H.build_pptx, "pptx") if kind == "ppt" else (H.build_docx, "docx")
             blob = await asyncio.to_thread(builder, data)
         except Exception:
             log.exception("doc build")
-            return await message.answer("😕 Не получилось собрать файл. Попробуй уточнить тему и повторить.")
-    await message.answer_document(BufferedInputFile(blob, H.safe_name(data.get("title", ""), ext)),
-                                  caption="✅ Готово! Напиши новую тему или вернись в 🏠 Меню.")
+            raise LLMError("😕 Не получилось собрать файл. Попробуй уточнить тему и повторить.")
+    await message.answer_document(BufferedInputFile(blob, H.safe_name(data.get("title", "") or label, ext)),
+                                  caption="✅ Готово! Напиши новую тему или вернись в меню.",
+                                  reply_markup=after_kb("doc"))
+    await after_answer(message, uid)
 
 
-async def do_apps(message: Message, u, query: str):
-    if not take_quota(u["id"]):
+async def do_apps(message: Message, uid: int, query: str):
+    if not take_quota(uid, "apps"):
         return await message.answer(limit_text())
+    u = get_user(uid)
     term = query
     try:
-        term = await groq.chat(FAST_MODEL, [
+        term = await groq().chat(FAST_MODEL, [
             {"role": "system", "content": "Turn the request into a 2-4 word app store search query in the "
                                           "language of the request. Output only the query."},
             {"role": "user", "content": query}], temperature=0, max_tokens=30) or query
@@ -425,67 +763,104 @@ async def do_apps(message: Message, u, query: str):
     async with http.get("https://itunes.apple.com/search", timeout=aiohttp.ClientTimeout(total=20),
                         params={"term": term, "entity": "software", "country": "ru", "limit": 6}) as r:
         data = await r.json(content_type=None) if r.status == 200 else {}
+    apps = data.get("results", [])
     lines = [f"🔍 <b>{html.escape(term)}</b>\n\n📱 <b>iPhone (App Store):</b>"]
-    for a in data.get("results", []):
+    for a in apps:
         rating = f"⭐ {a['averageUserRating']:.1f} · " if a.get("averageUserRating") else ""
         lines.append(f"• <a href=\"{html.escape(a['trackViewUrl'], quote=True)}\">{html.escape(a['trackName'])}</a>"
-                     f" — {rating}{html.escape(a.get('formattedPrice', ''))}")
-    if len(lines) == 1:
+                     f" — {rating}{html.escape(a.get('formattedPrice', ''))} · {html.escape(a.get('primaryGenreName', ''))}")
+    if not apps:
         lines.append("ничего не нашёл")
     lines.append(f"\n🤖 <b>Android:</b> <a href=\"https://play.google.com/store/search?q={quote(term)}&c=apps\">"
                  "открыть поиск в Google Play</a>")
-    await message.answer("\n".join(lines), disable_web_page_preview=True)
+    if apps:  # описание и помощь с выбором
+        brief = "\n".join(f"- {a['trackName']}: {a.get('averageUserRating', 0):.1f}★, "
+                          f"{a.get('formattedPrice', '')}; {(a.get('description') or '')[:200]}" for a in apps[:5])
+        try:
+            tip = await groq().chat(FAST_MODEL, [
+                {"role": "system", "content": "Ты помогаешь выбрать приложение. По запросу и списку выбери 1–2 "
+                                              "лучших и объясни выбор в 2–3 коротких предложениях на русском."},
+                {"role": "user", "content": f"Запрос: {query}\n{brief}"}], max_tokens=250)
+            if tip:
+                lines.append(f"\n💡 <b>Совет:</b> {html.escape(tip)}")
+        except LLMError:
+            pass
+    await message.answer("\n".join(lines), disable_web_page_preview=True, reply_markup=after_kb("apps"))
+    await after_answer(message, uid)
 
 
-async def do_file_question(message: Message, u, question: str):
+async def do_file_question(message: Message, uid: int, question: str):
+    u = get_user(uid)
     if not u["file_text"]:
         return await message.answer("📁 Сначала пришли файл (PDF, DOCX, XLSX, PPTX, TXT, CSV) или фото.")
-    uid = u["id"]
-    if not take_quota(uid):
+    if not take_quota(uid, "file"):
         return await message.answer(limit_text())
-    model_id, title = pick_model(u)
     ctx = H.pick_context(u["file_text"], question, FILE_CHARS)
     task = question or "Сделай краткое содержание: главные мысли, ключевые цифры и выводы."
     extra = "Ты анализируешь файл пользователя. Отвечай по его содержимому; если ответа в файле нет — так и скажи."
-    msgs = [{"role": "system", "content": build_system(u, title, extra)}, *get_hist(uid, 6),
+    msgs = [{"role": "system", "content": build_system(u, extra)}, *get_hist(uid, 6),
             {"role": "user", "content": f"Файл «{u['file_name']}» (фрагменты):\n\"\"\"\n{ctx}\n\"\"\"\n\nЗадание: {task}"}]
     async with ChatActionSender.typing(bot=message.bot, chat_id=message.chat.id):
-        ans = await groq.chat(model_id, msgs)
+        ans = await ask(u, msgs)
     add_hist(uid, "user", f"[про файл {u['file_name']}] {task}")
     add_hist(uid, "assistant", ans)
-    await send_long(message, ans or "Не нашёл ответа в файле.")
+    await send_long(message, ans or "Не нашёл ответа в файле.", after_kb("files"))
+    await after_answer(message, uid)
+
+
+async def do_feedback(message: Message, uid: int, text: str):
+    u = get_user(uid)
+    set_mode(uid, "chat")
+    if not ADMIN_IDS:
+        return await message.answer("💌 Спасибо! (Получатель отзывов пока не настроен.)")
+    for admin in ADMIN_IDS:
+        await quiet(message.bot.send_message(
+            admin, f"💌 <b>Отзыв</b> от {html.escape(u['name'] or '')} (<code>{uid}</code>):\n{html.escape(text[:3500])}"))
+    await message.answer("💌 Спасибо! Отзыв отправлен.", reply_markup=kb([HOME]))
+
+
+PENDING_BC: dict[int, str] = {}
+
+
+async def dispatch_text(message: Message, text: str, uid: int | None = None, name: str = ""):
+    uid = uid or message.from_user.id
+    u = get_user(uid, name or message.from_user.full_name)
+    mode = u["mode"]
+    m = re.match(r"^\s*(?:запомни|remember)\s*[:,—-]?\s*(.{3,200})$", text, re.I | re.S)
+    if m and mode not in ("feedback", "bc"):
+        if not u["mem_on"]:
+            return await message.answer("🧠 Память выключена. Включи её в ⚙️ Настройках.")
+        add_fact(uid, m.group(1).strip())
+        return await message.answer("🧠 Запомнил!", reply_markup=kb([btn("🧠 Память", "m:mem"), HOME]))
+    if mode == "feedback":
+        return await do_feedback(message, uid, text)
+    if mode == "bc" and is_admin(uid):
+        PENDING_BC[uid] = text
+        return await message.answer(f"📣 Отправить всем пользователям?\n\n{html.escape(text[:1500])}",
+                                    reply_markup=kb([btn("✅ Отправить", "ad:send"), btn("❌ Отмена", "ad:cancel")]))
+    set_user(uid, last_text=text)
+    if mode == "img":
+        factory, label = (lambda: do_image(message, uid, text)), STATUS["img"]
+    elif mode.startswith("doc:"):
+        factory, label = (lambda: do_doc(message, uid, text, mode[4:])), STATUS["doc"]
+    elif mode == "apps":
+        factory, label = (lambda: do_apps(message, uid, text)), STATUS["apps"]
+    elif mode == "files":
+        factory, label = (lambda: do_file_question(message, uid, text)), STATUS["file"]
+    elif mode == "hw":
+        extra = HW_SYSTEM + (f" Предмет: {u['subject']}." if u["subject"] else "")
+        factory, label = (lambda: do_chat(message, uid, text, extra)), STATUS["chat"]
+    elif mode.startswith("text:") and mode[5:] in TEXT_KINDS:
+        extra = TEXT_KINDS[mode[5:]][2]
+        factory, label = (lambda: do_chat(message, uid, text, extra)), STATUS["chat"]
+    else:
+        factory, label = (lambda: do_chat(message, uid, text)), STATUS["chat"]
+    await run_job(message, uid, factory, label)
 
 
 # ====================== ХЕНДЛЕРЫ ======================
 router = Router()
-
-
-async def guarded(message: Message, coro):
-    try:
-        await coro
-    except LLMError as e:
-        await message.answer(e.user_msg)
-    except Exception:
-        log.exception("handler failed")
-        await message.answer("⚠️ Что-то пошло не так. Попробуй ещё раз.")
-
-
-async def dispatch_text(message: Message, text: str):
-    u = get_user(message.from_user.id, message.from_user.full_name)
-    mode = u["mode"]
-    if mode == "img":
-        job = do_image(message, u, text)
-    elif mode.startswith("doc:"):
-        job = do_doc(message, u, text, mode[4:])
-    elif mode == "apps":
-        job = do_apps(message, u, text)
-    elif mode == "files":
-        job = do_file_question(message, u, text)
-    elif mode == "hw":
-        job = do_chat(message, u, text, HW_SYSTEM)
-    else:
-        job = do_chat(message, u, text)
-    await guarded(message, job)
+SLOW = "🐢 Не так быстро, пожалуйста — я не успеваю."
 
 
 @router.message(CommandStart())
@@ -498,8 +873,27 @@ async def cmd_start(message: Message):
 
 @router.message(Command("help"))
 async def cmd_help(message: Message):
-    await message.answer("Просто напиши вопрос, пришли фото задания, файл или голосовое. "
-                         "Остальное — в /menu. Память: /memory.")
+    await message.answer(
+        "ℹ️ <b>Что я умею</b>\nПросто напиши вопрос, пришли фото задания, файл или голосовое.\n\n"
+        "/menu — главное меню\n/profile — профиль\n/model — выбрать нейросеть\n/limits — лимиты\n"
+        "/memory — память\n/history — история диалога\n/cancel — отменить запрос\n/feedback — написать нам")
+
+
+@router.message(Command("profile"))
+async def cmd_profile(message: Message):
+    await send_view(message, profile_view(get_user(message.from_user.id, message.from_user.full_name)))
+
+
+@router.message(Command("model"))
+async def cmd_model(message: Message):
+    set_mode(message.from_user.id, "chat")
+    await send_view(message, chat_view(get_user(message.from_user.id, message.from_user.full_name)))
+
+
+@router.message(Command("limits"))
+async def cmd_limits(message: Message):
+    await message.answer(limits_text(get_user(message.from_user.id, message.from_user.full_name)),
+                         reply_markup=kb([HOME]))
 
 
 @router.message(Command("memory"))
@@ -507,36 +901,37 @@ async def cmd_memory(message: Message):
     await send_view(message, mem_view(message.from_user.id))
 
 
+@router.message(Command("history"))
+async def cmd_history(message: Message):
+    await send_view(message, hist_view(message.from_user.id))
+
+
+@router.message(Command("cancel"))
+async def cmd_cancel(message: Message):
+    t = TASKS.get(message.from_user.id)
+    if t:
+        t.cancel()
+    else:
+        await message.answer("Сейчас нечего отменять.")
+
+
+@router.message(Command("feedback"))
+async def cmd_feedback(message: Message):
+    set_mode(message.from_user.id, "feedback")
+    await message.answer("💌 Напиши отзыв, идею или сообщение об ошибке — я передам администратору.")
+
+
+@router.message(Command("admin"))
 @router.message(Command("stats"))
-async def cmd_stats(message: Message):
-    if message.from_user.id not in ADMIN_IDS:
-        return
-    n = db.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
-    today = db.execute("SELECT COALESCE(SUM(used),0) c FROM users WHERE day=?",
-                       (date.today().isoformat(),)).fetchone()["c"]
-    await message.answer(f"👥 Пользователей: {n}\n📨 Запросов сегодня: {today}")
+async def cmd_admin(message: Message):
+    if not is_admin(message.from_user.id):
+        return await message.answer("🔒 Только для администратора. Свой ID см. в /profile и "
+                                    "добавь его в переменную ADMIN_IDS.")
+    await send_view(message, admin_view())
 
 
-def mem_view(uid: int):
-    facts = get_facts(uid)
-    text = ("🧠 <b>Память</b>\nЯ запоминаю важное о тебе из чата, чтобы отвечать точнее.\n\n"
-            + ("\n".join(f"• {html.escape(f)}" for f in facts) if facts else "Пока ничего не запомнил."))
-    rows = ([[btn("🗑 Очистить память", "mem:clear")]] if facts else []) + [HOME]
-    return text, InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-MODE_TEXT = {
-    "chat": "💬 <b>Чат с ИИ</b>\nМодель: <b>{model}</b>\nПросто пиши вопрос — можно и голосовым. "
-            "Сменить модель — в ⚙️ Настройках.",
-    "hw": "📚 <b>Помощь с домашкой</b>\nПришли фото задания или напиши условие: математика, физика, химия, "
-          "русский, английский. Объясню по шагам. Можешь прислать свой ответ — проверю.",
-    "img": "🎨 <b>Генерация картинок</b>\nОпиши, что нарисовать. Например: «кот-космонавт на Луне, "
-           "цифровая живопись».",
-    "files": "📁 <b>Файлы и анализ</b>\nПришли файл (PDF, DOCX, XLSX, PPTX, TXT, CSV) или фото. Перескажу, "
-             "найду нужное и отвечу на вопросы. В подписи к файлу можно сразу написать вопрос.",
-    "apps": "🔍 <b>Поиск приложений</b>\nНапиши, какое приложение нужно, например: «трекер привычек» или "
-            "«учить английский». Покажу варианты из App Store и ссылку на Google Play.",
-}
+async def send_view(message: Message, view: tuple):
+    await message.answer(view[0], reply_markup=view[1])
 
 
 @router.callback_query(F.data.startswith("m:"))
@@ -544,43 +939,70 @@ async def on_menu(cq: CallbackQuery):
     key, uid = cq.data[2:], cq.from_user.id
     u = get_user(uid, cq.from_user.full_name)
     await cq.answer()
+    msg = cq.message
     if key == "home":
         set_mode(uid, "chat")
-        return await cq.message.answer(WELCOME, reply_markup=menu_kb())
+        return await msg.answer(WELCOME, reply_markup=menu_kb())
+    if key == "chat":
+        set_mode(uid, "chat")
+        return await send_view(msg, chat_view(get_user(uid)))
+    if key == "hw":
+        set_mode(uid, "hw")
+        return await send_view(msg, hw_view(get_user(uid)))
     if key in MODE_TEXT:
         set_mode(uid, key)
-        return await cq.message.answer(MODE_TEXT[key].format(model=html.escape(pick_model(u)[1])),
-                                       reply_markup=InlineKeyboardMarkup(inline_keyboard=[HOME]))
+        return await msg.answer(MODE_TEXT[key], reply_markup=kb([HOME]))
     if key == "docs":
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [btn("📊 Презентация (PowerPoint)", "m:ppt")], [btn("📄 Документ (Word)", "m:word")], HOME])
-        return await cq.message.answer("📊 <b>Презентации и документы</b>\nЧто создаём?", reply_markup=kb)
-    if key in ("ppt", "word"):
+        return await send_view(msg, docs_view())
+    if key in ("ppt", "word", "xlsx"):
         set_mode(uid, f"doc:{key}")
-        what = "презентации" if key == "ppt" else "документа"
-        return await cq.message.answer(
-            f"Напиши тему {what}. Можно добавить пожелания (число слайдов, для кого, стиль).",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[HOME]))
+        what = {"ppt": "презентации", "word": "документа", "xlsx": "таблицы"}[key]
+        return await msg.answer(f"Напиши тему {what}. Можно добавить пожелания (объём, для кого, стиль).",
+                                reply_markup=kb([HOME]))
+    if key == "texts":
+        return await send_view(msg, texts_view())
     if key == "mem":
-        return await send_view(cq.message, mem_view(uid))
+        return await send_view(msg, mem_view(uid))
+    if key == "prof":
+        return await send_view(msg, profile_view(u))
+    if key == "lim":
+        return await msg.answer(limits_text(u), reply_markup=kb([HOME]))
     if key == "set":
-        return await send_view(cq.message, settings_view(u))
+        return await send_view(msg, settings_view(u))
+    if key == "fb":
+        set_mode(uid, "feedback")
+        return await msg.answer("💌 Напиши отзыв, идею или сообщение об ошибке — я передам администратору.")
     if key == "sub":
-        return await cq.message.answer(
-            "👑 <b>Подписка</b>\nСейчас всё бесплатно (до "
-            f"{DAILY_LIMIT} запросов в день). Подписка с большими лимитами появится позже.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[HOME]))
+        return await msg.answer(
+            f"👑 <b>Подписка</b>\nСейчас всё бесплатно: до {DAILY_LIMIT} запросов в день. "
+            "Подписка с большими лимитами появится позже.", reply_markup=kb([HOME]))
 
 
-def settings_view(u):
-    rows = [[btn(("✅ " if k == u["model"] else "") + t, f"set:model:{k}")] for k, (_, t) in AVAILABLE.items()]
-    rows.append([btn(("✅ " if u["style"] == k else "") + t, f"set:style:{k}")
-                 for k, t in (("short", "Кратко"), ("normal", "Обычно"), ("long", "Подробно"))])
-    rows.append([btn(("✅ " if u["lang"] == k else "") + t, f"set:lang:{k}")
-                 for k, t in (("ru", "🇷🇺 Русский"), ("en", "🇬🇧 English"))])
-    rows.append([btn("🧠 Память: " + ("вкл ✅" if u["mem_on"] else "выкл"), f"set:mem:{0 if u['mem_on'] else 1}")])
-    rows.append(HOME)
-    return "⚙️ <b>Настройки</b>\nМодель, стиль ответов, язык и память.", InlineKeyboardMarkup(inline_keyboard=rows)
+@router.callback_query(F.data.startswith("cm:"))
+async def on_chat_model(cq: CallbackQuery):
+    key = cq.data[3:]
+    if key in AVAILABLE:
+        set_user(cq.from_user.id, model=key)
+    await cq.answer("Модель выбрана")
+    await show(cq, chat_view(get_user(cq.from_user.id)))
+
+
+@router.callback_query(F.data.startswith("sub:"))
+async def on_subject(cq: CallbackQuery):
+    i = int(cq.data[4:])
+    set_user(cq.from_user.id, subject=SUBJECTS[i] if 0 <= i < len(SUBJECTS) else "")
+    await cq.answer("Готово")
+    await show(cq, hw_view(get_user(cq.from_user.id)))
+
+
+@router.callback_query(F.data.startswith("tx:"))
+async def on_text_kind(cq: CallbackQuery):
+    kind = cq.data[3:]
+    await cq.answer()
+    if kind in TEXT_KINDS:
+        set_mode(cq.from_user.id, f"text:{kind}")
+        label, hint, _ = TEXT_KINDS[kind]
+        await cq.message.answer(f"<b>{label}</b>\n{hint}", reply_markup=kb([btn("✍️ Другое", "m:texts"), HOME]))
 
 
 @router.callback_query(F.data.startswith("set:"))
@@ -597,39 +1019,153 @@ async def on_settings(cq: CallbackQuery):
     elif field == "mem" and val in ("0", "1"):
         set_user(uid, mem_on=int(val))
     await cq.answer("Сохранено")
-    await show(cq, *settings_view(get_user(uid)))
+    await show(cq, settings_view(get_user(uid)))
 
 
-@router.callback_query(F.data == "mem:clear")
-async def on_mem_clear(cq: CallbackQuery):
-    db.execute("DELETE FROM memories WHERE uid=?", (cq.from_user.id,))
-    db.commit()
-    await cq.answer("Память очищена")
-    await show(cq, *mem_view(cq.from_user.id))
+@router.callback_query(F.data.startswith("mem:"))
+async def on_memory(cq: CallbackQuery):
+    parts, uid = cq.data.split(":"), cq.from_user.id
+    if parts[1] == "del":
+        db.execute("DELETE FROM memories WHERE id=? AND uid=?", (int(parts[2]), uid))
+        db.commit()
+    elif parts[1] == "clear":
+        db.execute("DELETE FROM memories WHERE uid=?", (uid,))
+        db.commit()
+    elif parts[1] == "tog":
+        set_user(uid, mem_on=0 if get_user(uid)["mem_on"] else 1)
+    await cq.answer("Готово")
+    await show(cq, mem_view(uid))
+
+
+@router.callback_query(F.data.startswith("h:"))
+async def on_history(cq: CallbackQuery):
+    uid = cq.from_user.id
+    if cq.data == "h:clear":
+        db.execute("DELETE FROM history WHERE uid=?", (uid,))
+        db.commit()
+        await cq.answer("История очищена")
+    else:
+        await cq.answer()
+    await show(cq, hist_view(uid))
+
+
+@router.callback_query(F.data == "x:cancel")
+async def on_cancel(cq: CallbackQuery):
+    t = TASKS.get(cq.from_user.id)
+    await cq.answer("Отменяю…" if t else "Уже готово")
+    if t:
+        t.cancel()
+
+
+@router.callback_query(F.data == "x:again")
+async def on_again(cq: CallbackQuery):
+    uid = cq.from_user.id
+    u = get_user(uid, cq.from_user.full_name)
+    await cq.answer()
+    if not u["last_text"]:
+        return await cq.message.answer("Нечего повторять — напиши запрос.")
+    if flood(uid):
+        return await cq.message.answer(SLOW)
+    await dispatch_text(cq.message, u["last_text"], uid, cq.from_user.full_name)
 
 
 @router.callback_query(F.data == "f:sum")
 async def on_file_summary(cq: CallbackQuery):
+    uid = cq.from_user.id
     await cq.answer()
-    await guarded(cq.message, do_file_question(cq.message, get_user(cq.from_user.id), ""))
+    await run_job(cq.message, uid, lambda: do_file_question(cq.message, uid, ""), STATUS["file"])
 
 
+@router.callback_query(F.data == "f:docx")
+async def on_file_docx(cq: CallbackQuery):
+    uid = cq.from_user.id
+    await cq.answer()
+    last = [h for h in get_hist(uid, 4) if h["role"] == "assistant"]
+    if not last:
+        return await cq.message.answer("Пока нечего сохранять.")
+    u = get_user(uid)
+    blob = await asyncio.to_thread(H.docx_from_text, u["file_name"] or "Результат", last[-1]["content"])
+    await cq.message.answer_document(BufferedInputFile(blob, H.safe_name(u["file_name"] or "Результат", "docx")),
+                                     caption="📄 Готово!")
+
+
+# ---------- админ ----------
+@router.callback_query(F.data.startswith("ad:"))
+async def on_admin(cq: CallbackQuery):
+    uid, key = cq.from_user.id, cq.data[3:]
+    if not is_admin(uid):
+        return await cq.answer("Нет доступа", show_alert=True)
+    await cq.answer()
+    back = kb([btn("🛠 Админка", "ad:home"), HOME])
+    if key == "home":
+        return await show(cq, admin_view())
+    if key == "stats":
+        c = lambda q, *a: db.execute(q, a).fetchone()[0]  # noqa: E731
+        week = (now().date() - timedelta(days=6)).isoformat()
+        kinds = db.execute("SELECT kind, SUM(n) s FROM stats WHERE day>=? GROUP BY kind ORDER BY s DESC", (week,))
+        text = (f"📊 <b>Статистика</b>\n👥 Пользователей: <b>{c('SELECT COUNT(*) FROM users')}</b>\n"
+                f"🟢 Активных сегодня: <b>{c('SELECT COUNT(*) FROM users WHERE day=?', today())}</b>\n"
+                f"📨 Запросов сегодня: <b>{c('SELECT COALESCE(SUM(used),0) FROM users WHERE day=?', today())}</b>\n"
+                f"📈 Всего запросов: <b>{c('SELECT COALESCE(SUM(total),0) FROM users')}</b>\n\n"
+                "За 7 дней по типам:\n" + ("\n".join(f"• {r['kind']}: {r['s']}" for r in kinds) or "—"))
+        return await show(cq, (text, back))
+    if key == "models":
+        listing = await refresh_models()
+        return await show(cq, (f"🔄 <b>Доступные модели</b>\n{html.escape(listing)}\n\n"
+                               f"👁 Для фото: {html.escape(', '.join(VISION_LIST) or '—')}", back))
+    if key == "rate":
+        lines = [f"<b>{n}</b>: " + ", ".join(f"{k.replace('x-ratelimit-', '')}={v}" for k, v in d.items())
+                 for n, d in RATE.items()] or ["Данных пока нет — сделай запрос."]
+        return await show(cq, ("📡 <b>Лимиты API</b>\n" + "\n".join(html.escape(x) for x in lines), back))
+    if key == "bc":
+        set_mode(uid, "bc")
+        return await cq.message.answer("📣 Напиши текст рассылки следующим сообщением.")
+    if key == "cancel":
+        PENDING_BC.pop(uid, None)
+        set_mode(uid, "chat")
+        return await show(cq, ("Рассылка отменена.", back))
+    if key == "send":
+        text = PENDING_BC.pop(uid, "")
+        set_mode(uid, "chat")
+        if not text:
+            return await show(cq, ("Нечего отправлять.", back))
+        ok = 0
+        for r in db.execute("SELECT id FROM users").fetchall():
+            try:
+                await cq.bot.send_message(r["id"], text, parse_mode=None)
+                ok += 1
+            except Exception:
+                pass
+            await asyncio.sleep(0.05)
+        return await show(cq, (f"✅ Отправлено: {ok}", back))
+
+
+# ---------- сообщения ----------
 @router.message(F.photo)
 async def on_photo(message: Message):
-    u = get_user(message.from_user.id, message.from_user.full_name)
-    buf = await message.bot.download(message.photo[-1])
-    b64 = base64.b64encode(buf.read()).decode()
+    uid = message.from_user.id
+    if flood(uid):
+        return await message.answer(SLOW)
+    u = get_user(uid, message.from_user.full_name)
     caption = message.caption or ""
     if u["mode"] == "files":
         prompt, extra = caption or "Опиши, что на изображении, и выпиши весь текст и данные.", ""
     else:
-        prompt, extra = caption or "Реши задание с фото и объясни по шагам.", HW_SYSTEM
-    await guarded(message, do_vision(message, u, b64, prompt, extra))
+        prompt = caption or "Реши задание с фото и объясни по шагам."
+        extra = HW_SYSTEM + (f" Предмет: {u['subject']}." if u["subject"] else "")
+
+    async def job():
+        buf = await message.bot.download(message.photo[-1])
+        await do_vision(message, uid, base64.b64encode(buf.read()).decode(), prompt, extra)
+
+    await run_job(message, uid, job, STATUS["vision"])
 
 
 @router.message(F.document)
 async def on_document(message: Message):
-    u = get_user(message.from_user.id, message.from_user.full_name)
+    uid = message.from_user.id
+    if flood(uid):
+        return await message.answer(SLOW)
     doc = message.document
     if (doc.file_size or 0) > 20 * 1024 * 1024:
         return await message.answer("📦 Файл больше 20 МБ — это лимит Telegram для ботов.")
@@ -645,58 +1181,101 @@ async def on_document(message: Message):
             return await message.answer("😕 Не смог прочитать файл. Возможно, он повреждён или защищён паролем.")
     if not text:
         return await message.answer("📄 Текста в файле нет (возможно, это скан). Пришли фото страницы — прочитаю.")
-    set_mode(u["id"], "files")
-    set_user(u["id"], file_name=name, file_text=text[:80000])
-    u = get_user(u["id"])
+    set_mode(uid, "files")
+    set_user(uid, file_name=name, file_text=text[:80000])
     if message.caption:
-        return await guarded(message, do_file_question(message, u, message.caption))
-    kb = InlineKeyboardMarkup(inline_keyboard=[[btn("📝 Краткое содержание", "f:sum")], HOME])
+        set_user(uid, last_text=message.caption)
+        return await run_job(message, uid, lambda: do_file_question(message, uid, message.caption), STATUS["file"])
     size = f"{len(text):,}".replace(",", " ")
     await message.answer(f"✅ Файл «{html.escape(name)}» принят ({size} символов).\n"
-                         "Задай вопрос по нему или нажми кнопку.", reply_markup=kb)
+                         "Задай вопрос по нему или нажми кнопку.",
+                         reply_markup=kb([btn("📝 Краткое содержание", "f:sum")], [HOME]))
 
 
 @router.message(F.voice)
 async def on_voice(message: Message):
-    async def run():
+    uid = message.from_user.id
+    if flood(uid):
+        return await message.answer(SLOW)
+    try:
         async with ChatActionSender.typing(bot=message.bot, chat_id=message.chat.id):
             buf = await message.bot.download(message.voice)
-            text = await groq.transcribe(buf.read())
-        if not text:
-            return await message.answer("🎙 Ничего не расслышал. Попробуй ещё раз.")
-        await message.answer(f"🎙 <i>{html.escape(text)}</i>")
-        await dispatch_text(message, text)
-    await guarded(message, run())
+            text = await groq().transcribe(buf.read())
+    except LLMError as e:
+        return await message.answer(e.user_msg)
+    if not text:
+        return await message.answer("🎙 Ничего не расслышал. Попробуй ещё раз.")
+    await message.answer(f"🎙 <i>{html.escape(text)}</i>")
+    await dispatch_text(message, text)
 
 
 @router.message(F.text & ~F.text.startswith("/"))
 async def on_text(message: Message):
+    if flood(message.from_user.id):
+        return await message.answer(SLOW)
     await dispatch_text(message, message.text)
 
 
-# ====================== ЗАПУСК ======================
+# ====================== ФОНОВЫЕ ЗАДАЧИ ======================
+async def notify_restored(bot: Bot):
+    """Сообщаем тем, кто упёрся в лимит, что он восстановился."""
+    rows = db.execute("SELECT id FROM users WHERE notify=1 AND day!=?", (today(),)).fetchall()
+    for r in rows:
+        try:
+            await bot.send_message(r["id"], "✅ <b>Лимит восстановился!</b> Можно снова писать мне 🚀",
+                                   reply_markup=kb([HOME]))
+        except Exception:
+            pass
+        set_user(r["id"], notify=0)
+        await asyncio.sleep(0.05)
+
+
+async def background(bot: Bot):
+    ticks = 0
+    while True:
+        await asyncio.sleep(60)
+        ticks += 1
+        try:
+            await notify_restored(bot)
+            if ticks % 360 == 0:  # раз в 6 часов проверяем доступность моделей
+                await refresh_models()
+        except Exception:
+            log.exception("background")
+
+
 async def health(_):
     return web.Response(text="AI 914 ok")
 
 
 async def main():
-    global groq, http
+    global http
     if not BOT_TOKEN or not GROQ_KEY:
         raise SystemExit("Задай переменные окружения BOT_TOKEN и GROQ_API_KEY (см. README.md)")
     http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90), trust_env=True)
-    groq = Groq(GROQ_KEY, http)
+    PROV["groq"] = LLM("groq", "https://api.groq.com/openai/v1", GROQ_KEY, http)
+    if OPENROUTER_KEY:
+        PROV["openrouter"] = LLM("openrouter", "https://openrouter.ai/api/v1", OPENROUTER_KEY, http)
     await refresh_models()
 
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
     dp.include_router(router)
-    await bot.set_my_commands([BotCommand(command="menu", description="Главное меню"),
-                               BotCommand(command="memory", description="Что я о тебе помню"),
-                               BotCommand(command="help", description="Помощь")])
+    await bot.set_my_commands([
+        BotCommand(command="menu", description="Главное меню"),
+        BotCommand(command="model", description="Выбрать нейросеть"),
+        BotCommand(command="profile", description="Мой профиль"),
+        BotCommand(command="limits", description="Лимиты"),
+        BotCommand(command="memory", description="Память"),
+        BotCommand(command="history", description="История диалога"),
+        BotCommand(command="cancel", description="Отменить запрос"),
+        BotCommand(command="feedback", description="Обратная связь"),
+        BotCommand(command="help", description="Помощь")])
+    spawn(background(bot))
 
     app = web.Application()
     app.router.add_get("/", health)
     if WEBHOOK_URL:
+        import hashlib
         secret = os.getenv("WEBHOOK_SECRET") or hashlib.sha256(BOT_TOKEN.encode()).hexdigest()[:32]
         path = f"/tg/{secret}"
         SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=secret).register(app, path=path)
@@ -714,7 +1293,13 @@ async def main():
             await web.TCPSite(runner, "0.0.0.0", PORT).start()
         await bot.delete_webhook(drop_pending_updates=True)
         log.info("Polling режим")
-        await dp.start_polling(bot)
+        while True:  # автоматическое восстановление соединения
+            try:
+                await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+                break
+            except Exception:
+                log.exception("Polling упал, перезапуск через 5 с")
+                await asyncio.sleep(5)
 
 
 if __name__ == "__main__":

@@ -209,3 +209,56 @@ def build_docx(data: dict) -> bytes:
     buf = io.BytesIO()
     d.save(buf)
     return buf.getvalue()
+
+
+def build_xlsx(data: dict) -> bytes:
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    wb, first = Workbook(), True
+    for sh in (data.get("sheets") or [])[:5]:
+        ws = wb.active if first else wb.create_sheet()
+        first = False
+        ws.title = re.sub(r"[\[\]*?/\\:]", "", str(sh.get("name") or "Лист"))[:30] or "Лист"
+        headers = [str(h) for h in sh.get("headers") or []]
+        if headers:
+            ws.append(headers)
+            for c in ws[1]:
+                c.font = Font(bold=True, color="FFFFFF")
+                c.fill = PatternFill("solid", fgColor="6D28D9")
+                c.alignment = Alignment(horizontal="center", vertical="center")
+            ws.freeze_panes = "A2"
+        for row in (sh.get("rows") or [])[:500]:
+            ws.append([c if isinstance(c, (int, float)) else str(c) for c in row])
+        for i, col in enumerate(ws.columns, 1):
+            width = max((len(str(c.value)) for c in col if c.value is not None), default=8)
+            ws.column_dimensions[get_column_letter(i)].width = min(max(width + 2, 10), 50)
+    if first:
+        wb.active.append(["Нет данных"])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def docx_from_text(title: str, text: str) -> bytes:
+    """Ответ нейросети (простой Markdown) -> Word-документ."""
+    from docx import Document
+
+    d = Document()
+    d.add_heading(title or "Документ", 0)
+    for block in re.split(r"\n\s*\n", text.strip()):
+        for line in block.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            m = re.match(r"^#{1,6}\s*(.+)$", line)
+            if m:
+                d.add_heading(m.group(1).replace("**", ""), 1)
+            elif re.match(r"^[-*•]\s+", line):
+                d.add_paragraph(re.sub(r"^[-*•]\s+", "", line).replace("**", ""), style="List Bullet")
+            else:
+                d.add_paragraph(line.replace("**", ""))
+    buf = io.BytesIO()
+    d.save(buf)
+    return buf.getvalue()
