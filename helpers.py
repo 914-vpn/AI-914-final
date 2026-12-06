@@ -141,13 +141,40 @@ def pick_context(text: str, question: str, limit: int) -> str:
 
 # ---------- презентации и документы ----------
 
-def build_pptx(data: dict) -> bytes:
-    from pptx import Presentation
+THEMES = {  # ключ: (название, фон, текст, акцент, второй фон для карточек)
+    "purple": ("🟣 Тёмно-фиолетовая", "140A2E", "F3EEFF", "A78BFA", "241545"),
+    "light": ("⚪ Светлая", "FFFFFF", "1F2937", "6D28D9", "EEF0F6"),
+    "blue": ("🔵 Синяя", "0B1F3A", "EAF2FF", "5AA9FF", "13315C"),
+    "green": ("🟢 Зелёная", "0C2A1E", "E9FFF3", "4ADE80", "14412F"),
+    "red": ("🔴 Красная", "2A0C10", "FFEDEE", "F87171", "451419"),
+    "gold": ("⚫ Чёрно-золотая", "0B0B0B", "F5F0E1", "D4AF37", "1C1A14"),
+}
+
+
+def _rgb(h: str):
     from pptx.dml.color import RGBColor
+    return RGBColor(int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+
+def _fit_image(photo: bytes, box_w: float, box_h: float):
+    """Размер картинки (в дюймах) так, чтобы она влезла в рамку с сохранением пропорций."""
+    from PIL import Image
+    w, h = Image.open(io.BytesIO(photo)).size
+    k = min(box_w / w, box_h / h)
+    return w * k, h * k
+
+
+def build_pptx(data: dict, theme: str = "purple", photos: list | None = None) -> bytes:
+    """data: {title, subtitle, slides:[{title, bullets, layout, photo, image}]}.
+    layout: text | image_right | image_left | full_image. photo — номер фото пользователя (с 0)
+    или image — картинка, созданная ИИ (bytes в словаре slide['image_bytes'])."""
+    from pptx import Presentation
     from pptx.enum.shapes import MSO_SHAPE
     from pptx.util import Inches, Pt
 
-    BG, FG, AC = RGBColor(0x14, 0x0A, 0x2E), RGBColor(0xF3, 0xEE, 0xFF), RGBColor(0xA7, 0x8B, 0xFA)
+    _, bg, fg, ac, card = THEMES.get(theme, THEMES["purple"])
+    BG, FG, AC, CARD = _rgb(bg), _rgb(fg), _rgb(ac), _rgb(card)
+    photos = photos or []
     prs = Presentation()
     prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
     blank = prs.slide_layouts[6]
@@ -158,11 +185,12 @@ def build_pptx(data: dict) -> bytes:
         s.background.fill.fore_color.rgb = BG
         return s
 
-    def bar(s, x, y, w, h):
+    def rect(s, x, y, w, h, color):
         r = s.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(x), Inches(y), Inches(w), Inches(h))
         r.fill.solid()
-        r.fill.fore_color.rgb = AC
+        r.fill.fore_color.rgb = color
         r.line.fill.background()
+        return r
 
     def text(s, x, y, w, h, lines, size, color, bold=False, gap=0):
         tf = s.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h)).text_frame
@@ -176,17 +204,45 @@ def build_pptx(data: dict) -> bytes:
             if gap:
                 p.space_after = Pt(gap)
 
+    def picture(s, blob, x, y, w, h):
+        pw, ph = _fit_image(blob, w, h)
+        s.shapes.add_picture(io.BytesIO(blob), Inches(x + (w - pw) / 2), Inches(y + (h - ph) / 2),
+                             Inches(pw), Inches(ph))
+
     title = str(data.get("title") or "Презентация")
     s = new_slide()
-    bar(s, 0.8, 2.6, 0.12, 1.9)
+    rect(s, 0.8, 2.6, 0.12, 1.9, AC)
     text(s, 1.2, 2.4, 11, 2.2, [title], 44, FG, bold=True)
     text(s, 1.2, 4.7, 11, 0.8, [str(data.get("subtitle") or "AI 914")], 22, AC)
 
     for sl in (data.get("slides") or [])[:20]:
+        blob = sl.get("image_bytes")
+        pi = sl.get("photo")
+        if blob is None and isinstance(pi, int) and 0 <= pi < len(photos):
+            blob = photos[pi]
+        layout = sl.get("layout") if blob else "text"
         s = new_slide()
-        bar(s, 0.8, 0.55, 0.1, 0.8)
-        text(s, 1.1, 0.45, 11.4, 1.1, [str(sl.get("title", ""))], 34, AC, bold=True)
+        head = str(sl.get("title", ""))
         bullets = [str(b) for b in (sl.get("bullets") or [])][:7]
+        try:
+            if layout == "full_image":
+                picture(s, blob, 0, 0, 13.333, 7.5)
+                rect(s, 0, 5.6, 13.333, 1.9, CARD)
+                text(s, 0.8, 5.75, 11.8, 1.6, [head] + bullets[:2], 28, FG, bold=True)
+                continue
+            rect(s, 0.8, 0.55, 0.1, 0.8, AC)
+            if layout in ("image_right", "image_left"):
+                tx, ix = (0.8, 7.6) if layout == "image_right" else (6.4, 0.8)
+                rect(s, ix - 0.15, 1.7, 5.2, 5.3, CARD)
+                picture(s, blob, ix, 1.85, 4.9, 5.0)
+                text(s, 1.1 if layout == "image_right" else 6.7, 0.45, 5.6, 1.2, [head], 30, AC, bold=True)
+                size = 22 if sum(map(len, bullets)) < 320 else 18
+                text(s, tx, 1.8, 6.0, 5.2, [f"•  {b}" for b in bullets], size, FG, gap=10)
+                continue
+        except Exception:  # битая картинка не должна ломать презентацию
+            s = new_slide()
+            rect(s, 0.8, 0.55, 0.1, 0.8, AC)
+        text(s, 1.1, 0.45, 11.4, 1.1, [head], 34, AC, bold=True)
         size = 24 if sum(map(len, bullets)) < 450 else 20
         text(s, 1.1, 1.8, 11.4, 5.2, [f"•  {b}" for b in bullets], size, FG, gap=12)
     buf = io.BytesIO()
@@ -194,14 +250,25 @@ def build_pptx(data: dict) -> bytes:
     return buf.getvalue()
 
 
-def build_docx(data: dict) -> bytes:
+def build_docx(data: dict, theme: str = "purple") -> bytes:
     from docx import Document
+    from docx.shared import RGBColor
 
+    _, _, _, ac, _ = THEMES.get(theme, THEMES["purple"])
+    accent = RGBColor(int(ac[0:2], 16), int(ac[2:4], 16), int(ac[4:6], 16))
+    if theme == "light":
+        accent = RGBColor(0x6D, 0x28, 0xD9)
     d = Document()
-    d.add_heading(str(data.get("title") or "Документ"), 0)
+
+    def heading(text, level):
+        h = d.add_heading(text, level)
+        for r in h.runs:
+            r.font.color.rgb = accent
+
+    heading(str(data.get("title") or "Документ"), 0)
     for sec in data.get("sections") or []:
         if sec.get("heading"):
-            d.add_heading(str(sec["heading"]), 1)
+            heading(str(sec["heading"]), 1)
         for para in sec.get("paragraphs") or []:
             d.add_paragraph(str(para))
         for b in sec.get("bullets") or []:
@@ -211,11 +278,14 @@ def build_docx(data: dict) -> bytes:
     return buf.getvalue()
 
 
-def build_xlsx(data: dict) -> bytes:
+def build_xlsx(data: dict, theme: str = "purple") -> bytes:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
 
+    _, bg, fg, ac, _ = THEMES.get(theme, THEMES["purple"])
+    head_fill = ac if theme != "light" else "6D28D9"
+    head_font = "FFFFFF" if theme not in ("gold", "green") else "111111"
     wb, first = Workbook(), True
     for sh in (data.get("sheets") or [])[:5]:
         ws = wb.active if first else wb.create_sheet()
@@ -225,8 +295,8 @@ def build_xlsx(data: dict) -> bytes:
         if headers:
             ws.append(headers)
             for c in ws[1]:
-                c.font = Font(bold=True, color="FFFFFF")
-                c.fill = PatternFill("solid", fgColor="6D28D9")
+                c.font = Font(bold=True, color=head_font)
+                c.fill = PatternFill("solid", fgColor=head_fill)
                 c.alignment = Alignment(horizontal="center", vertical="center")
             ws.freeze_panes = "A2"
         for row in (sh.get("rows") or [])[:500]:

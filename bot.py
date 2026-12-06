@@ -10,7 +10,9 @@ import os
 import random
 import re
 import sqlite3
+import sys
 import time
+import zlib
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import quote
 
@@ -26,6 +28,11 @@ from aiogram.utils.chat_action import ChatActionSender
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 
 import helpers as H
+import f_chat
+import f_create
+import f_study
+import f_tools
+import nav
 
 try:
     from dotenv import load_dotenv
@@ -39,7 +46,12 @@ log = logging.getLogger("ai914")
 # ====================== НАСТРОЙКИ ======================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 GROQ_KEY = os.getenv("GROQ_API_KEY", "")
-OPENROUTER_KEY = os.getenv("OPENROUTER_API_KEY", "")  # необязательно: даёт ChatGPT, Claude, Gemini
+OPENROUTER_KEY = os.getenv("OPENROUTER_API_KEY", "")  # необязательно: ChatGPT, Claude и др. (платно)
+GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")          # бесплатно: Google AI Studio
+DEEPSEEK_KEY = os.getenv("DEEPSEEK_API_KEY", "")      # DeepSeek напрямую (нужен баланс на платформе)
+HF_TOKEN = os.getenv("HF_TOKEN", "")                  # Hugging Face: генерация картинок
+TAVILY_KEY = os.getenv("TAVILY_API_KEY", "")          # необязательно: поиск в интернете (есть и без ключа)
+VT_KEY = os.getenv("VIRUSTOTAL_API_KEY", "")          # необязательно: проверка ссылок
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()}
 DAILY_LIMIT = int(os.getenv("DAILY_LIMIT", "60"))        # запросов на человека в сутки
 TZ_HOURS = int(os.getenv("TZ_HOURS", "3"))               # сутки считаются по этому часовому поясу (3 = Москва)
@@ -49,46 +61,25 @@ HISTORY_N = int(os.getenv("HISTORY_N", "12"))            # сколько про
 DB_PATH = os.getenv("DB_PATH", "ai914.db")
 FILE_CHARS = int(os.getenv("FILE_CHARS", "12000"))
 VISION_MODEL = os.getenv("VISION_MODEL", "")
-FAST_MODEL = os.getenv("FAST_MODEL", "llama-3.1-8b-instant")
+FAST_MODEL = os.getenv("FAST_MODEL", "")
 STT_MODEL = os.getenv("STT_MODEL", "whisper-large-v3-turbo")
-IMAGE_URL = os.getenv(
-    "IMAGE_URL",
-    "https://image.pollinations.ai/prompt/{prompt}?width=1024&height=1024&nologo=true&seed={seed}")
 WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").rstrip("/")
 PORT = int(os.getenv("PORT", "0"))
 BASE = os.path.dirname(os.path.abspath(__file__))
 BANNER = next((p for p in (os.path.join(BASE, "assets", n) for n in ("banner.jpg", "logo.jpg"))
                if os.path.exists(p)), "")
 
-# ключ -> (провайдер, id модели, название). Недоступные автоматически скрываются при запуске.
-MODELS: dict[str, tuple[str, str, str]] = {}
-if OPENROUTER_KEY:
-    MODELS.update({
-        "chatgpt": ("openrouter", "openai/gpt-4o-mini", "ChatGPT"),
-        "claude": ("openrouter", "anthropic/claude-3.5-haiku", "Claude"),
-        "gemini": ("openrouter", "google/gemini-2.5-flash", "Gemini"),
-        "deepseek_or": ("openrouter", "deepseek/deepseek-chat", "DeepSeek V3"),
-    })
-MODELS.update({
-    "llama": ("groq", "llama-3.3-70b-versatile", "Llama 3.3 70B"),
-    "gptoss": ("groq", "openai/gpt-oss-120b", "GPT-OSS 120B"),
-    "qwen": ("groq", "qwen/qwen3-32b", "Qwen3 32B"),
-    "llama4": ("groq", "meta-llama/llama-4-maverick-17b-128e-instruct", "Llama 4 Maverick"),
-    "deepseek": ("groq", "deepseek-r1-distill-llama-70b", "DeepSeek R1"),
-    "fast": ("groq", "llama-3.1-8b-instant", "Llama 3.1 8B ⚡"),
-})
-# новые модели без правки кода: EXTRA_MODELS="ключ|провайдер|id|Название;ключ2|..."
-for item in filter(None, os.getenv("EXTRA_MODELS", "").split(";")):
-    parts = item.split("|")
-    if len(parts) == 4:
-        MODELS[parts[0].strip()] = (parts[1].strip(), parts[2].strip(), parts[3].strip())
-AVAILABLE = dict(MODELS)
-DEFAULT_MODEL = "llama"
-VISION_CANDIDATES = [m for m in (
-    VISION_MODEL, "meta-llama/llama-4-scout-17b-16e-instruct",
-    "meta-llama/llama-4-maverick-17b-128e-instruct", "meta-models/muse-spark-open",
-    "qwen/qwen3.8-27b") if m]
-VISION_LIST = list(VISION_CANDIDATES)
+# Модели подбираются автоматически при запуске из списков провайдеров (см. refresh_models).
+# ключ -> (провайдер, id модели, название)
+AVAILABLE: dict[str, tuple[str, str, str]] = {}
+DEFAULT_MODEL = ""
+EXTRA_RAW = [i for i in os.getenv("EXTRA_MODELS", "").split(";") if i]   # ключ|провайдер|id|Название
+FAST_LIST: list[tuple[str, str]] = []     # (провайдер, id) быстрые модели для служебных задач
+VISION_LIST: list[str] = []               # модели Groq, понимающие фото
+REASONERS: list[str] = []                 # ключи моделей для «глубокого мышления»
+VISION_HINTS = ("llama-4", "scout", "maverick", "vision", "-vl", "muse-spark", "qwen3.8", "pixtral")
+if VISION_MODEL:
+    VISION_LIST.append(VISION_MODEL)
 PLAN_LIMITS = {"free": DAILY_LIMIT}  # задел под подписку: позже добавить "pro": 1000
 RATE: dict[str, dict] = {}           # последние заголовки лимитов Groq (для админа)
 
@@ -119,6 +110,11 @@ CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INT
 CREATE INDEX IF NOT EXISTS h_uid ON history(uid);
 CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, fact TEXT);
 CREATE TABLE IF NOT EXISTS stats(day TEXT, kind TEXT, n INTEGER DEFAULT 0, PRIMARY KEY(day, kind));
+CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, text TEXT, ts TEXT);
+CREATE TABLE IF NOT EXISTS reminders(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, due INTEGER,
+    text TEXT, done INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS mistakes(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, subject TEXT,
+    q TEXT, correct TEXT, why TEXT);
 """)
 USER_COLS = {
     "model": "TEXT DEFAULT 'llama'", "style": "TEXT DEFAULT 'normal'", "lang": "TEXT DEFAULT 'ru'",
@@ -126,6 +122,8 @@ USER_COLS = {
     "day": "TEXT DEFAULT ''", "used": "INTEGER DEFAULT 0", "total": "INTEGER DEFAULT 0",
     "file_name": "TEXT DEFAULT ''", "file_text": "TEXT DEFAULT ''", "last_text": "TEXT DEFAULT ''",
     "subject": "TEXT DEFAULT ''", "notify": "INTEGER DEFAULT 0", "joined": "TEXT DEFAULT ''",
+    "prefs": "TEXT DEFAULT '{}'", "bonus": "INTEGER DEFAULT 0", "bonus_day": "TEXT DEFAULT ''",
+    "streak": "INTEGER DEFAULT 0", "last_reward": "TEXT DEFAULT ''",
 }
 _have = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
 for _c, _t in USER_COLS.items():
@@ -140,7 +138,28 @@ def get_user(uid: int, name: str = "") -> sqlite3.Row:
         db.execute("INSERT INTO users(id,name,joined) VALUES(?,?,?)", (uid, name, today()))
         db.commit()
         row = db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+    elif name and row["name"] != name:  # имя в Telegram могло измениться
+        db.execute("UPDATE users SET name=? WHERE id=?", (name, uid))
+        db.commit()
+        row = db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
     return row
+
+
+def pget(uid: int, key: str, default=None):
+    """Личные настройки пользователя (класс, тема, характер и т. д.) хранятся одним JSON."""
+    try:
+        return json.loads(get_user(uid)["prefs"] or "{}").get(key, default)
+    except ValueError:
+        return default
+
+
+def pset(uid: int, **kw):
+    try:
+        d = json.loads(get_user(uid)["prefs"] or "{}")
+    except ValueError:
+        d = {}
+    d.update(kw)
+    set_user(uid, prefs=json.dumps(d, ensure_ascii=False))
 
 
 def set_user(uid: int, **kw):
@@ -193,7 +212,8 @@ def is_admin(uid: int) -> bool:
 
 
 def limit_for(u) -> int:
-    return PLAN_LIMITS.get(u["plan"], DAILY_LIMIT)
+    extra = u["bonus"] if u["bonus_day"] == today() else 0   # награда за серию действует в тот же день
+    return PLAN_LIMITS.get(u["plan"], DAILY_LIMIT) + extra
 
 
 def used_today(u) -> int:
@@ -219,7 +239,7 @@ def take_quota(uid: int, kind: str = "chat") -> bool:
 
 
 def limit_text() -> str:
-    return (f"😴 <b>Лимит на сегодня исчерпан</b> ({DAILY_LIMIT} запросов).\n"
+    return (f"😴 <b>Лимит на сегодня исчерпан</b> ({DAILY_LIMIT} запросов).\n🎁 Забери ежедневную награду в «Планах» — это даёт бонус.\n"
             f"⏳ Восстановится через <b>{reset_in()}</b>, и я напишу тебе об этом.")
 
 
@@ -256,14 +276,14 @@ class LLM:
             return {m["id"] for m in (await r.json()).get("data", [])}
 
     async def chat(self, model: str, messages: list, temperature: float = 0.6,
-                   max_tokens: int = 2048, json_mode: bool = False) -> str:
+                   max_tokens: int = 2048, json_mode: bool = False, deep: bool = False) -> str:
         base = {"model": model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
         extra: dict = {}
         if json_mode:
             extra["response_format"] = {"type": "json_object"}
         if self.name == "groq":
             if "gpt-oss" in model:
-                extra["reasoning_effort"] = "low"
+                extra["reasoning_effort"] = "high" if deep else "low"
             elif "qwen3" in model or "deepseek-r1" in model:
                 extra["reasoning_format"] = "hidden"
         payload = {**base, **extra}
@@ -318,50 +338,136 @@ def groq() -> LLM:
     return PROV["groq"]
 
 
+SKIP_WORDS = ("whisper", "guard", "tts", "orpheus", "compound", "safeguard", "embed", "image", "audio",
+              "live", "robotics", "imagen", "veo", "aqa", "transcribe", "moderation", "playai")
+FAMILIES = [  # (подстрока в id, семейство, красивое имя)
+    ("gpt-oss", "gptoss", "GPT-OSS"), ("llama", "llama", "Llama"), ("qwen", "qwen", "Qwen"),
+    ("deepseek", "deepseek", "DeepSeek"), ("kimi", "kimi", "Kimi"), ("gemini", "gemini", "Gemini"),
+    ("gemma", "gemma", "Gemma"), ("mistral", "mistral", "Mistral"), ("muse", "muse", "Muse"),
+]
+
+
+def family_of(model_id: str) -> tuple[str, str]:
+    low = model_id.lower()
+    for sub, fam, nice in FAMILIES:
+        if sub in low:
+            return fam, nice
+    return "other", "Модель"
+
+
+def model_key(prov: str, mid: str) -> str:
+    return f"{prov[0]}{zlib.crc32(mid.encode()):x}"  # короткий и стабильный ключ для кнопок
+
+
+def model_label(prov: str, mid: str) -> str:
+    fam, nice = family_of(mid)
+    tail = mid.split("/")[-1]
+    tail = tail.replace("models/", "")
+    label = f"{nice} · {tail}" if fam != "other" else tail
+    return label[:38] + (" ⚡" if is_small(mid) else "")
+
+
+def is_small(mid: str) -> bool:
+    return bool(re.search(r"(?<![\d.])(1b|3b|7b|8b|9b|12b|14b|17b|20b)(?!\d)|instant|flash-lite|lite", mid.lower()))
+
+
+def size_hint(mid: str) -> int:
+    m = re.search(r"(\d+)b", mid.lower())
+    return int(m.group(1)) if m else 50
+
+
 async def refresh_models() -> str:
-    """Проверка доступности моделей: оставляем только реально существующие."""
-    global AVAILABLE, VISION_LIST
-    ids: dict[str, set] = {}
+    """Подбор моделей: берём то, что реально отдаёт провайдер сейчас (названия у Groq часто меняются)."""
+    global AVAILABLE, VISION_LIST, FAST_LIST, REASONERS, DEFAULT_MODEL
+    found: dict[str, tuple[str, str, str]] = {}
+    fast: list[tuple[str, str]] = []
+    errors = []
     for name, prov in PROV.items():
         try:
-            ids[name] = await prov.models()
-        except Exception:
+            ids = sorted(await prov.models())
+        except Exception as e:
             log.exception("Список моделей %s не получен", name)
-    found = {k: v for k, v in MODELS.items() if v[0] not in ids or v[1] in ids[v[0]]}
-    if not any(v[0] == "groq" for v in found.values()) and ids.get("groq"):
-        skip = ("whisper", "guard", "tts", "orpheus", "compound")
-        auto = next((i for i in sorted(ids["groq"]) if not any(s in i for s in skip)), None)
-        if auto:
-            found["auto"] = ("groq", auto, auto)
+            errors.append(name)
+            continue
+        ids = [i.replace("models/", "") if name == "gemini" else i for i in ids]
+        ids = [i for i in ids if not any(w in i.lower() for w in SKIP_WORDS)]
+        if name == "gemini":  # у Google много версий: оставляем свежие flash/pro без экспериментальных
+            ids = [i for i in ids if i.startswith("gemini") and not any(x in i for x in ("preview-", "exp", "-001", "-002", "thinking"))]
+            ids.sort(key=lambda i: [int(x) for x in re.findall(r"\d+", i)][:3], reverse=True)
+            picked = []
+            for kind in ("flash", "pro"):
+                picked += [i for i in ids if kind in i and "lite" not in i][:1]
+            ids = picked or ids[:2]
+        if name == "deepseek":
+            ids = [i for i in ids if i.startswith("deepseek")]
+        for mid in ids:
+            found[model_key(name, mid)] = (name, mid, model_label(name, mid))
+    if OPENROUTER_KEY and "openrouter" in PROV:
+        for k, mid, label in (("or_gpt", "openai/gpt-4o-mini", "ChatGPT (OpenRouter)"),
+                              ("or_claude", "anthropic/claude-3.5-haiku", "Claude (OpenRouter)")):
+            found[k] = ("openrouter", mid, label)
+    for item in EXTRA_RAW:
+        p = item.split("|")
+        if len(p) == 4:
+            found[p[0].strip()] = (p[1].strip(), p[2].strip(), p[3].strip())
     if found:
         AVAILABLE = found
-    if ids.get("groq"):
-        vis = [m for m in VISION_CANDIDATES if m in ids["groq"]]
-        VISION_LIST = vis or VISION_LIST
-    log.info("Модели: %s | vision: %s", [v[1] for v in AVAILABLE.values()], VISION_LIST)
-    return "\n".join(f"• {v[2]} — {v[1]}" for v in AVAILABLE.values())
+    # быстрые модели для служебных задач: сначала мелкие, потом остальные
+    groq_ids = [v[1] for v in found.values() if v[0] == "groq"]
+    ordered = sorted(groq_ids, key=lambda i: (not is_small(i), size_hint(i)))
+    if FAST_MODEL:
+        ordered.insert(0, FAST_MODEL)
+    fast = [("groq", i) for i in ordered]
+    fast += [(v[0], v[1]) for v in found.values() if v[0] == "gemini" and is_small(v[1])]
+    FAST_LIST = fast or FAST_LIST
+    vis = [i for i in groq_ids if any(h in i.lower() for h in VISION_HINTS)]
+    if VISION_MODEL and VISION_MODEL not in vis:
+        vis.insert(0, VISION_MODEL)
+    VISION_LIST = vis or VISION_LIST
+    REASONERS = [k for k, v in found.items() if family_of(v[1])[0] in ("deepseek", "gptoss", "qwen")
+                 or "pro" in v[1] or "reason" in v[1]]
+    pref = next((k for k, v in found.items() if v[0] == "groq" and "llama" in v[1] and "70b" in v[1]), None)
+    pref = pref or next((k for k, v in found.items() if v[0] == "groq" and not is_small(v[1])), None)
+    DEFAULT_MODEL = pref or next(iter(found), "")
+    log.info("Модели: %s | быстрые: %s | vision: %s | ошибки: %s", [v[1] for v in found.values()],
+             FAST_LIST[:3], VISION_LIST, errors)
+    return "\n".join(f"• {v[2]} — {v[1]}" for v in found.values()) or "Нет моделей (проверь ключи API)."
 
 
-def pick_model(u) -> tuple[str, str, str]:
-    return AVAILABLE.get(u["model"]) or AVAILABLE.get(DEFAULT_MODEL) or next(iter(AVAILABLE.values()))
+def pick_model(u, mk: str | None = None) -> tuple[str, str, str]:
+    if not AVAILABLE:
+        raise LLMError("🤖 Нейросети пока не подключились. Попробуй через минуту.", "model")
+    return (AVAILABLE.get(mk or "") or AVAILABLE.get(u["model"]) or AVAILABLE.get(DEFAULT_MODEL)
+            or next(iter(AVAILABLE.values())))
 
 
-async def ask(u, messages: list, **kw) -> str:
-    prov, model_id, _ = pick_model(u)
-    return await PROV[prov].chat(model_id, messages, **kw)
+async def ask(u, messages: list, mk: str | None = None, deep: bool = False, **kw) -> str:
+    """Запрос к модели пользователя; если модель пропала у провайдера — пробуем быструю запасную."""
+    prov, model_id, _ = pick_model(u, mk)
+    try:
+        return await PROV[prov].chat(model_id, messages, deep=deep, **kw)
+    except LLMError as e:
+        if e.kind != "model":
+            raise
+    return await fast_chat(messages, **kw)
+
+
+async def fast_chat(messages: list, **kw) -> str:
+    """Служебные задачи (перефраз, память, подбор приложений): перебираем быстрые модели по очереди."""
+    last = None
+    for prov, mid in FAST_LIST or [(p, v) for p, v in [(x[0], x[1]) for x in AVAILABLE.values()]]:
+        if prov not in PROV:
+            continue
+        try:
+            return await PROV[prov].chat(mid, messages, **kw)
+        except LLMError as e:
+            last = e
+            if e.kind not in ("model", "rate"):
+                raise
+    raise last or LLMError("🤖 Нейросети пока не подключились. Попробуй через минуту.", "model")
 
 
 # ====================== ПРОМПТЫ ======================
-SUBJECTS = ["Математика", "Алгебра", "Геометрия", "Физика", "Химия", "Биология", "История",
-            "География", "Русский язык", "Английский язык", "Сочинение", "Подготовка к контрольной"]
-
-HW_SYSTEM = ("Ты — терпеливый репетитор для школьников и студентов (математика, алгебра, геометрия, физика, "
-             "химия, биология, история, география, русский и английский, сочинения). Решай по шагам: "
-             "1) что дано и что найти, 2) решение с пояснениями и объяснением формул, 3) ответ. "
-             "Если пользователь прислал свой ответ — проверь, найди ошибки и объясни. Для подготовки к "
-             "контрольной — коротко повтори теорию и дай тренировочные задания. "
-             "Формулы пиши обычным текстом (x^2, √, дроби через /), без LaTeX.")
-
 TEXT_KINDS = {
     "post": ("📝 Пост", "Напиши тему и площадку (Telegram, Instagram, VK…) — сделаю готовый пост.",
              "Ты копирайтер. Пиши цепляющие посты для соцсетей, с эмодзи и хэштегами, готовые к публикации."),
@@ -388,20 +494,11 @@ MEM_PROMPT = ("Из сообщения пользователя вытащи у�
               "номера документов, политику, религию, интимное и разовые просьбы. "
               'Верни JSON: {"facts": ["коротко, от третьего лица"]} или {"facts": []}.')
 
-DOC_PROMPTS = {
-    "ppt": ('Составь презентацию по теме пользователя. Верни JSON: {"title": "...", "subtitle": "...", '
-            '"slides": [{"title": "...", "bullets": ["короткий тезис", "..."]}]}. '
-            "Если число слайдов не указано — 8. 3–5 тезисов на слайд, каждый до 110 символов. "
-            "Язык — как у пользователя."),
-    "word": ('Напиши структурированный документ по теме пользователя. Верни JSON: {"title": "...", '
-             '"sections": [{"heading": "...", "paragraphs": ["..."], "bullets": ["..."]}]}. '
-             "4–7 разделов, содержательно. Язык — как у пользователя."),
-    "xlsx": ('Создай таблицу по запросу пользователя. Верни JSON: {"title": "...", "sheets": [{"name": "...", '
-             '"headers": ["..."], "rows": [["...", 1]]}]}. Числа — числами, до 40 строк, '
-             "до 5 листов. Язык — как у пользователя."),
-}
-DOC_META = {"ppt": ("Презентация", H.build_pptx, "pptx"), "word": ("Документ", H.build_docx, "docx"),
-            "xlsx": ("Таблица", H.build_xlsx, "xlsx")}
+TEXT_HOOKS: list = []     # async (message, uid, u, text) -> bool   — модули перехватывают тексты своих режимов
+PHOTO_HOOKS: list = []    # async (message, uid, u) -> bool
+DOC_HOOKS: list = []      # async (message, uid, u, name, text) -> bool
+SYSTEM_HOOKS: list = []   # (u) -> str   — добавки к системному промпту (характер и т. п.)
+BG_HOOKS: list = []       # async (bot) -> None  — раз в минуту (напоминания)
 
 
 def build_system(u, extra: str = "") -> str:
@@ -409,10 +506,14 @@ def build_system(u, extra: str = "") -> str:
              "long": "Отвечай подробно, с примерами."}.get(u["style"], "")
     lang = ("Отвечай на русском, если пользователь не пишет на другом языке."
             if u["lang"] == "ru" else "Reply in English unless the user writes in another language.")
-    title = pick_model(u)[2]
+    title = pick_model(u)[2] if AVAILABLE else "нейросети"
     s = (f"Ты — AI 914, дружелюбный ИИ-ассистент в Telegram. {style} {lang} "
          "Форматируй простым Markdown: **жирный**, списки, ```код```. Без таблиц и LaTeX. "
          f"Если спросят, какая ты модель, скажи: работаю на {title}; не выдавай себя за другую модель.")
+    for hook in SYSTEM_HOOKS:
+        add = hook(u)
+        if add:
+            s += " " + add
     if extra:
         s += " " + extra
     facts = get_facts(u["id"]) if u["mem_on"] else []
@@ -467,19 +568,20 @@ async def quiet(coro):
 
 
 WELCOME = ("<b>Добро пожаловать в AI 914!</b> 👋\n\n"
-           "Твой персональный ИИ-ассистент с памятью, генерацией и многими полезными функциями.\n\n"
+           "Твой персональный ИИ-ассистент с памятью, генерацией и многими полезными функциями.\n"
+           "В каждом разделе есть подсказка, что там внутри.\n\n"
            "Выбери, что хочешь сделать:")
 _banner_id: str | None = None
 
 
 def menu_kb() -> InlineKeyboardMarkup:
     return kb(
-        [btn("💬 Чат с ИИ", "m:chat"), btn("🎨 Картинки", "m:img")],
-        [btn("📚 Домашка", "m:hw"), btn("📁 Файлы и анализ", "m:files")],
-        [btn("📊 Презентации и документы", "m:docs")],
-        [btn("✍️ Тексты и идеи", "m:texts"), btn("🔍 Игры и приложения", "m:apps")],
-        [btn("🧠 Память", "m:mem"), btn("👤 Профиль", "m:prof")],
-        [btn("⚙️ Настройки", "m:set"), btn("👑 Подписка", "m:sub")])
+        [btn("🟣 Чат с ИИ", "n:chat"), btn("💜 Учёба", "n:study")],
+        [btn("🔮 Создание", "n:create"), btn("🟣 Файлы и фото", "m:files")],
+        [btn("💜 Интернет", "n:web"), btn("🔮 Инструменты", "n:tools")],
+        [btn("🟣 Развлечения", "n:fun"), btn("💜 Планы", "n:plans")],
+        [btn("🔮 Работа", "n:work"), btn("🟣 Память", "m:mem")],
+        [btn("💜 Кабинет", "m:prof"), btn("🔮 Настройки", "m:set")])
 
 
 async def send_welcome(message: Message):
@@ -498,34 +600,6 @@ async def send_welcome(message: Message):
 
 
 # ---------- экраны ----------
-def chat_view(u) -> tuple:
-    cur = pick_model(u)
-    text = (f"💬 <b>Чат с ИИ</b>\n🤖 Сейчас отвечает: <b>{html.escape(cur[2])}</b>\n\n"
-            "Выбери нейросеть кнопками ниже или просто пиши вопрос — можно и голосовым 🎙\n"
-            "💡 «запомни: …» — сохраню это в память.")
-    cur_key = u["model"] if u["model"] in AVAILABLE else next(iter(AVAILABLE))
-    btns = [btn(("✅ " if k == cur_key else "") + v[2], f"cm:{k}") for k, v in AVAILABLE.items()]
-    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
-    rows.append([btn("⚙️ Настройки", "m:set"), HOME])
-    return text, InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def hw_view(u) -> tuple:
-    text = ("📚 <b>Помощь с домашкой</b>\nПришли <b>фото задания</b> или напиши условие. "
-            "Решу по шагам, объясню формулы, проверю твой ответ.\n"
-            f"Предмет: <b>{html.escape(u['subject'] or 'любой')}</b>")
-    btns = [btn(("✅ " if u["subject"] == s else "") + s, f"sub:{i}") for i, s in enumerate(SUBJECTS)]
-    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
-    rows.append([btn("Любой предмет", "sub:-1"), HOME])
-    return text, InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def docs_view() -> tuple:
-    return ("📊 <b>Презентации и документы</b>\nЧто создаём? Файл придёт сюда, в чат.",
-            kb([btn("📊 Презентация (.pptx)", "m:ppt")], [btn("📄 Документ (.docx)", "m:word")],
-               [btn("📈 Таблица (.xlsx)", "m:xlsx")], [HOME]))
-
-
 def texts_view() -> tuple:
     btns = [btn(v[0], f"tx:{k}") for k, v in TEXT_KINDS.items()]
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)] + [[HOME]]
@@ -533,14 +607,15 @@ def texts_view() -> tuple:
 
 
 def settings_view(u) -> tuple:
-    rows = [[btn(("✅ " if k == u["model"] else "") + v[2], f"set:model:{k}")] for k, v in AVAILABLE.items()]
+    cur = u["model"] if u["model"] in AVAILABLE else DEFAULT_MODEL
+    rows = [[btn(("✅ " if k == cur else "🔮 ") + v[2], f"set:model:{k}")] for k, v in AVAILABLE.items()]
     rows.append([btn(("✅ " if u["style"] == k else "") + t, f"set:style:{k}")
                  for k, t in (("short", "Кратко"), ("normal", "Обычно"), ("long", "Подробно"))])
     rows.append([btn(("✅ " if u["lang"] == k else "") + t, f"set:lang:{k}")
                  for k, t in (("ru", "🇷🇺 Русский"), ("en", "🇬🇧 English"))])
     rows.append([btn("🧠 Память: " + ("вкл ✅" if u["mem_on"] else "выкл"), f"set:mem:{0 if u['mem_on'] else 1}")])
     rows.append([HOME])
-    return "⚙️ <b>Настройки</b>\nМодель, стиль ответов, язык и память.", InlineKeyboardMarkup(inline_keyboard=rows)
+    return f"⚙️ <b>Настройки</b>\nМодель (доступно: {len(AVAILABLE)}), стиль ответов, язык и память.", InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def limits_text(u) -> str:
@@ -558,14 +633,17 @@ def limits_text(u) -> str:
 def profile_view(u) -> tuple:
     facts = len(get_facts(u["id"]))
     style = {"short": "кратко", "normal": "обычно", "long": "подробно"}.get(u["style"], "")
-    text = (f"👤 <b>Мой профиль</b>\n\n🆔 <code>{u['id']}</code>\n📛 {html.escape(u['name'] or '—')}\n"
+    text = (f"👤 <b>Мой профиль</b>\n\n🆔 <code>{u['id']}</code>\n📛 Имя: <b>{html.escape(u['name'] or '—')}</b>\n"
             f"🎫 Тариф: <b>{'Free' if u['plan'] == 'free' else html.escape(u['plan'])}</b>\n"
             f"🤖 Модель: <b>{html.escape(pick_model(u)[2])}</b>\n🎛 Стиль: {style} · язык: {u['lang']}\n"
             f"🧠 Память: {'вкл' if u['mem_on'] else 'выкл'} ({facts} фактов)\n"
             f"📅 С нами с: {u['joined'] or '—'}\n\n" + limits_text(u).split("\n\n", 1)[1])
-    return text, kb([btn("📊 Лимиты", "m:lim"), btn("📜 История", "h:show")],
-                    [btn("🧠 Память", "m:mem"), btn("⚙️ Настройки", "m:set")],
-                    [btn("💌 Обратная связь", "m:fb"), HOME])
+    rows = [[btn("🟣 Лимиты", "m:lim"), btn("💜 История", "h:show")],
+            [btn("🔮 Память", "m:mem"), btn("🟣 Настройки", "m:set")],
+            [btn("💜 Награда дня", "pl:reward"), btn("🔮 Отзыв", "m:fb")]]
+    if is_admin(u["id"]):
+        rows.append([btn("🛠 Админка", "ad:home")])
+    return text, kb(*rows, [HOME])
 
 
 def hist_view(uid: int) -> tuple:
@@ -599,8 +677,7 @@ def admin_view() -> tuple:
 
 
 MODE_TEXT = {
-    "img": "🎨 <b>Генерация картинок</b>\nОпиши, что нарисовать. Например: «кот-космонавт на Луне, цифровая живопись».",
-    "files": "📁 <b>Файлы и анализ</b>\nПришли файл (PDF, DOCX, XLSX, PPTX, TXT, CSV) или фото. Перескажу, найду нужное "
+    "files": "📁 <b>Файлы и фото</b>\nПришли файл (PDF, DOCX, XLSX, PPTX, TXT, CSV) или фото. Перескажу, найду нужное "
              "и отвечу на вопросы. В подписи к файлу можно сразу написать вопрос.",
     "apps": "🔍 <b>Игры и приложения</b>\nНапиши, что ищешь: «трекер привычек», «игры-головоломки», «учить английский». "
             "Покажу варианты, дам совет и ссылку на Google Play.",
@@ -648,9 +725,9 @@ async def after_answer(message: Message, uid: int):
 # ====================== ФУНКЦИИ ======================
 async def extract_memory(uid: int, text: str):
     try:
-        out = await groq().chat(FAST_MODEL, [{"role": "system", "content": MEM_PROMPT},
-                                             {"role": "user", "content": text}],
-                                temperature=0, max_tokens=200, json_mode=True)
+        out = await fast_chat([{"role": "system", "content": MEM_PROMPT},
+                              {"role": "user", "content": text}],
+                             temperature=0, max_tokens=200, json_mode=True)
         for f in H.parse_json(out).get("facts", []):
             if isinstance(f, str) and 3 < len(f.strip()) <= 140:
                 add_fact(uid, f.strip())
@@ -667,83 +744,61 @@ def spawn(coro):
     t.add_done_callback(_bg.discard)
 
 
-async def do_chat(message: Message, uid: int, text: str, extra: str = ""):
-    if not take_quota(uid, "chat"):
-        return await message.answer(limit_text())
+async def do_chat(message: Message, uid: int, text: str, extra: str = "", *, mk: str | None = None,
+                  deep: bool = False, temp: float = 0.6, markup=None, kind: str = "chat",
+                  save: bool = True, max_tokens: int = 2048) -> str:
+    if not take_quota(uid, kind):
+        await message.answer(limit_text())
+        return ""
     u = get_user(uid)
     msgs = [{"role": "system", "content": build_system(u, extra)}, *get_hist(uid), {"role": "user", "content": text}]
     async with ChatActionSender.typing(bot=message.bot, chat_id=message.chat.id):
-        ans = await ask(u, msgs)
+        ans = await ask(u, msgs, mk=mk, deep=deep, temperature=temp, max_tokens=max_tokens)
     if not ans:
-        return await message.answer("🤔 Получился пустой ответ. Попробуй переформулировать.")
-    add_hist(uid, "user", text)
-    add_hist(uid, "assistant", ans)
-    await send_long(message, ans, after_kb(u["mode"]))
+        await message.answer("🤔 Получился пустой ответ. Попробуй переформулировать.")
+        return ""
+    if save:
+        add_hist(uid, "user", text)
+        add_hist(uid, "assistant", ans)
+    await send_long(message, ans, markup or after_kb(u["mode"]))
     await after_answer(message, uid)
-    if u["mem_on"] and u["mode"] == "chat" and len(text) >= 15:
+    if u["mem_on"] and u["mode"] == "chat" and len(text) >= 15 and save:
         spawn(extract_memory(uid, text))
+    return ans
 
 
-async def do_vision(message: Message, uid: int, image_b64: str, prompt: str, extra: str):
-    if not take_quota(uid, "vision"):
-        return await message.answer(limit_text())
+async def vision_text(uid: int, image_b64: str, prompt: str, extra: str = "", max_tokens: int = 3000) -> str:
+    """Отправляет фото в модель, умеющую видеть; если одна пропала — пробует следующую."""
     u = get_user(uid)
     content = [{"type": "text", "text": f"{build_system(u, extra)}\n\nЗадание: {prompt}"},
                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}}]
-    ans, last_err = "", None
-    async with ChatActionSender.typing(bot=message.bot, chat_id=message.chat.id):
-        for model in VISION_LIST:  # если модель пропала — пробуем следующую
-            try:
-                ans = await groq().chat(model, [{"role": "user", "content": content}], max_tokens=3000)
-                break
-            except LLMError as e:
-                last_err = e
-                if e.kind != "model":
-                    raise
-    if not ans and last_err:
-        raise last_err
-    add_hist(uid, "user", f"[фото] {prompt}")
-    add_hist(uid, "assistant", ans or "")
-    await send_long(message, ans or "Не получилось разобрать фото. Пришли его чётче.", after_kb(u["mode"]))
-    await after_answer(message, uid)
+    cands = [("groq", m) for m in VISION_LIST]
+    cands += [(v[0], v[1]) for v in AVAILABLE.values() if v[0] == "gemini"]  # Gemini тоже видит фото
+    if not cands:
+        raise LLMError("👀 Сейчас нет модели, которая умеет читать фото. Опиши задание текстом "
+                       "или добавь GEMINI_API_KEY (бесплатно).", "model")
+    last = None
+    for prov, model in cands:
+        if prov not in PROV:
+            continue
+        try:
+            return await PROV[prov].chat(model, [{"role": "user", "content": content}], max_tokens=max_tokens)
+        except LLMError as e:
+            last = e
+            if e.kind not in ("model", "rate"):
+                raise
+    raise last or LLMError("👀 Не получилось разобрать фото.", "model")
 
 
-async def do_image(message: Message, uid: int, prompt: str):
-    if not take_quota(uid, "image"):
-        return await message.answer(limit_text())
-    async with ChatActionSender.upload_photo(bot=message.bot, chat_id=message.chat.id):
-        en = await groq().chat(FAST_MODEL, [
-            {"role": "system", "content": "Rewrite the user's idea as a vivid English prompt for an image "
-                                          "generator, max 60 words. Output only the prompt."},
-            {"role": "user", "content": prompt}], max_tokens=150)
-        url = IMAGE_URL.format(prompt=quote(en or prompt), seed=random.randint(1, 10**6))
-        async with http.get(url, timeout=aiohttp.ClientTimeout(total=120)) as r:
-            data = await r.read()
-            ok = r.status == 200 and r.headers.get("content-type", "").startswith("image")
-    if not ok:
-        raise LLMError("🎨 Сервис картинок сейчас не отвечает. Попробуй ещё раз через минуту.")
-    await message.answer_photo(BufferedInputFile(data, "ai914.jpg"), caption="✨ Готово! Напиши ещё идею.",
-                               reply_markup=after_kb("img"))
-    await after_answer(message, uid)
-
-
-async def do_doc(message: Message, uid: int, topic: str, kind: str):
-    if not take_quota(uid, "doc"):
+async def do_vision(message: Message, uid: int, image_b64: str, prompt: str, extra: str, markup=None):
+    if not take_quota(uid, "vision"):
         return await message.answer(limit_text())
     u = get_user(uid)
-    label, builder, ext = DOC_META[kind]
-    async with ChatActionSender.upload_document(bot=message.bot, chat_id=message.chat.id):
-        raw = await ask(u, [{"role": "system", "content": DOC_PROMPTS[kind]}, {"role": "user", "content": topic}],
-                        temperature=0.5, max_tokens=3500, json_mode=True)
-        try:
-            data = H.parse_json(raw)
-            blob = await asyncio.to_thread(builder, data)
-        except Exception:
-            log.exception("doc build")
-            raise LLMError("😕 Не получилось собрать файл. Попробуй уточнить тему и повторить.")
-    await message.answer_document(BufferedInputFile(blob, H.safe_name(data.get("title", "") or label, ext)),
-                                  caption="✅ Готово! Напиши новую тему или вернись в меню.",
-                                  reply_markup=after_kb("doc"))
+    async with ChatActionSender.typing(bot=message.bot, chat_id=message.chat.id):
+        ans = await vision_text(uid, image_b64, prompt, extra)
+    add_hist(uid, "user", f"[фото] {prompt}")
+    add_hist(uid, "assistant", ans or "")
+    await send_long(message, ans or "Не получилось разобрать фото. Пришли его чётче.", markup or after_kb(u["mode"]))
     await after_answer(message, uid)
 
 
@@ -753,7 +808,7 @@ async def do_apps(message: Message, uid: int, query: str):
     u = get_user(uid)
     term = query
     try:
-        term = await groq().chat(FAST_MODEL, [
+        term = await fast_chat([
             {"role": "system", "content": "Turn the request into a 2-4 word app store search query in the "
                                           "language of the request. Output only the query."},
             {"role": "user", "content": query}], temperature=0, max_tokens=30) or query
@@ -777,7 +832,7 @@ async def do_apps(message: Message, uid: int, query: str):
         brief = "\n".join(f"- {a['trackName']}: {a.get('averageUserRating', 0):.1f}★, "
                           f"{a.get('formattedPrice', '')}; {(a.get('description') or '')[:200]}" for a in apps[:5])
         try:
-            tip = await groq().chat(FAST_MODEL, [
+            tip = await fast_chat([
                 {"role": "system", "content": "Ты помогаешь выбрать приложение. По запросу и списку выбери 1–2 "
                                               "лучших и объясни выбор в 2–3 коротких предложениях на русском."},
                 {"role": "user", "content": f"Запрос: {query}\n{brief}"}], max_tokens=250)
@@ -839,17 +894,13 @@ async def dispatch_text(message: Message, text: str, uid: int | None = None, nam
         return await message.answer(f"📣 Отправить всем пользователям?\n\n{html.escape(text[:1500])}",
                                     reply_markup=kb([btn("✅ Отправить", "ad:send"), btn("❌ Отмена", "ad:cancel")]))
     set_user(uid, last_text=text)
-    if mode == "img":
-        factory, label = (lambda: do_image(message, uid, text)), STATUS["img"]
-    elif mode.startswith("doc:"):
-        factory, label = (lambda: do_doc(message, uid, text, mode[4:])), STATUS["doc"]
-    elif mode == "apps":
+    for hook in TEXT_HOOKS:  # модули (чат, учёба, создание, инструменты) берут свои режимы
+        if await hook(message, uid, u, text):
+            return
+    if mode == "apps":
         factory, label = (lambda: do_apps(message, uid, text)), STATUS["apps"]
     elif mode == "files":
         factory, label = (lambda: do_file_question(message, uid, text)), STATUS["file"]
-    elif mode == "hw":
-        extra = HW_SYSTEM + (f" Предмет: {u['subject']}." if u["subject"] else "")
-        factory, label = (lambda: do_chat(message, uid, text, extra)), STATUS["chat"]
     elif mode.startswith("text:") and mode[5:] in TEXT_KINDS:
         extra = TEXT_KINDS[mode[5:]][2]
         factory, label = (lambda: do_chat(message, uid, text, extra)), STATUS["chat"]
@@ -874,7 +925,9 @@ async def cmd_start(message: Message):
 @router.message(Command("help"))
 async def cmd_help(message: Message):
     await message.answer(
-        "ℹ️ <b>Что я умею</b>\nПросто напиши вопрос, пришли фото задания, файл или голосовое.\n\n"
+        "ℹ️ <b>Что я умею</b>\nПросто напиши вопрос, пришли фото задания, файл или голосовое. "
+        "В /menu — разделы с подсказками: чат, учёба (классы 5–11), создание, интернет, инструменты, "
+        "развлечения, планы, работа.\n\n"
         "/menu — главное меню\n/profile — профиль\n/model — выбрать нейросеть\n/limits — лимиты\n"
         "/memory — память\n/history — история диалога\n/cancel — отменить запрос\n/feedback — написать нам")
 
@@ -887,7 +940,7 @@ async def cmd_profile(message: Message):
 @router.message(Command("model"))
 async def cmd_model(message: Message):
     set_mode(message.from_user.id, "chat")
-    await send_view(message, chat_view(get_user(message.from_user.id, message.from_user.full_name)))
+    await message.answer("🤖 Выбор нейросети — в разделе «Чат с ИИ».", reply_markup=kb([btn("🟣 Открыть", "n:chat")], [HOME]))
 
 
 @router.message(Command("limits"))
@@ -943,22 +996,9 @@ async def on_menu(cq: CallbackQuery):
     if key == "home":
         set_mode(uid, "chat")
         return await msg.answer(WELCOME, reply_markup=menu_kb())
-    if key == "chat":
-        set_mode(uid, "chat")
-        return await send_view(msg, chat_view(get_user(uid)))
-    if key == "hw":
-        set_mode(uid, "hw")
-        return await send_view(msg, hw_view(get_user(uid)))
     if key in MODE_TEXT:
         set_mode(uid, key)
         return await msg.answer(MODE_TEXT[key], reply_markup=kb([HOME]))
-    if key == "docs":
-        return await send_view(msg, docs_view())
-    if key in ("ppt", "word", "xlsx"):
-        set_mode(uid, f"doc:{key}")
-        what = {"ppt": "презентации", "word": "документа", "xlsx": "таблицы"}[key]
-        return await msg.answer(f"Напиши тему {what}. Можно добавить пожелания (объём, для кого, стиль).",
-                                reply_markup=kb([HOME]))
     if key == "texts":
         return await send_view(msg, texts_view())
     if key == "mem":
@@ -976,23 +1016,6 @@ async def on_menu(cq: CallbackQuery):
         return await msg.answer(
             f"👑 <b>Подписка</b>\nСейчас всё бесплатно: до {DAILY_LIMIT} запросов в день. "
             "Подписка с большими лимитами появится позже.", reply_markup=kb([HOME]))
-
-
-@router.callback_query(F.data.startswith("cm:"))
-async def on_chat_model(cq: CallbackQuery):
-    key = cq.data[3:]
-    if key in AVAILABLE:
-        set_user(cq.from_user.id, model=key)
-    await cq.answer("Модель выбрана")
-    await show(cq, chat_view(get_user(cq.from_user.id)))
-
-
-@router.callback_query(F.data.startswith("sub:"))
-async def on_subject(cq: CallbackQuery):
-    i = int(cq.data[4:])
-    set_user(cq.from_user.id, subject=SUBJECTS[i] if 0 <= i < len(SUBJECTS) else "")
-    await cq.answer("Готово")
-    await show(cq, hw_view(get_user(cq.from_user.id)))
 
 
 @router.callback_query(F.data.startswith("tx:"))
@@ -1147,16 +1170,16 @@ async def on_photo(message: Message):
     if flood(uid):
         return await message.answer(SLOW)
     u = get_user(uid, message.from_user.full_name)
+    for hook in PHOTO_HOOKS:  # домашка, презентации, чат и т. д. решают, что делать с фото
+        if await hook(message, uid, u):
+            return
     caption = message.caption or ""
-    if u["mode"] == "files":
-        prompt, extra = caption or "Опиши, что на изображении, и выпиши весь текст и данные.", ""
-    else:
-        prompt = caption or "Реши задание с фото и объясни по шагам."
-        extra = HW_SYSTEM + (f" Предмет: {u['subject']}." if u["subject"] else "")
+    prompt = caption or ("Опиши, что на изображении, и выпиши весь текст и данные."
+                         if u["mode"] == "files" else "Реши задание с фото и объясни по шагам.")
 
     async def job():
         buf = await message.bot.download(message.photo[-1])
-        await do_vision(message, uid, base64.b64encode(buf.read()).decode(), prompt, extra)
+        await do_vision(message, uid, base64.b64encode(buf.read()).decode(), prompt, "")
 
     await run_job(message, uid, job, STATUS["vision"])
 
@@ -1181,6 +1204,9 @@ async def on_document(message: Message):
             return await message.answer("😕 Не смог прочитать файл. Возможно, он повреждён или защищён паролем.")
     if not text:
         return await message.answer("📄 Текста в файле нет (возможно, это скан). Пришли фото страницы — прочитаю.")
+    for hook in DOC_HOOKS:
+        if await hook(message, uid, get_user(uid), name, text):
+            return
     set_mode(uid, "files")
     set_user(uid, file_name=name, file_text=text[:80000])
     if message.caption:
@@ -1233,11 +1259,14 @@ async def notify_restored(bot: Bot):
 async def background(bot: Bot):
     ticks = 0
     while True:
-        await asyncio.sleep(60)
+        await asyncio.sleep(30)
         ticks += 1
         try:
-            await notify_restored(bot)
-            if ticks % 360 == 0:  # раз в 6 часов проверяем доступность моделей
+            for hook in BG_HOOKS:
+                await hook(bot)
+            if ticks % 2 == 0:
+                await notify_restored(bot)
+            if ticks % 720 == 0:  # раз в 6 часов проверяем доступность моделей
                 await refresh_models()
         except Exception:
             log.exception("background")
@@ -1255,10 +1284,19 @@ async def main():
     PROV["groq"] = LLM("groq", "https://api.groq.com/openai/v1", GROQ_KEY, http)
     if OPENROUTER_KEY:
         PROV["openrouter"] = LLM("openrouter", "https://openrouter.ai/api/v1", OPENROUTER_KEY, http)
+    if GEMINI_KEY:
+        PROV["gemini"] = LLM("gemini", "https://generativelanguage.googleapis.com/v1beta/openai", GEMINI_KEY, http)
+    if DEEPSEEK_KEY:
+        PROV["deepseek"] = LLM("deepseek", "https://api.deepseek.com", DEEPSEEK_KEY, http)
     await refresh_models()
+    me = sys.modules[__name__]
+    for mod in (f_chat, f_study, f_create, f_tools, nav):
+        mod.setup(me)
 
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
+    for mod in (f_chat, f_study, f_create, f_tools, nav):
+        dp.include_router(mod.router)
     dp.include_router(router)
     await bot.set_my_commands([
         BotCommand(command="menu", description="Главное меню"),
