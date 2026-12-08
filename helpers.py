@@ -141,19 +141,43 @@ def pick_context(text: str, question: str, limit: int) -> str:
 
 # ---------- презентации и документы ----------
 
-THEMES = {  # ключ: (название, фон, текст, акцент, второй фон для карточек)
-    "purple": ("🟣 Тёмно-фиолетовая", "140A2E", "F3EEFF", "A78BFA", "241545"),
-    "light": ("⚪ Светлая", "FFFFFF", "1F2937", "6D28D9", "EEF0F6"),
-    "blue": ("🔵 Синяя", "0B1F3A", "EAF2FF", "5AA9FF", "13315C"),
-    "green": ("🟢 Зелёная", "0C2A1E", "E9FFF3", "4ADE80", "14412F"),
-    "red": ("🔴 Красная", "2A0C10", "FFEDEE", "F87171", "451419"),
-    "gold": ("⚫ Чёрно-золотая", "0B0B0B", "F5F0E1", "D4AF37", "1C1A14"),
+THEMES = {  # ключ: (название, фон, текст, акцент, цвет карточек)
+    "classic": ("Классика (белая, синий акцент)", "FFFFFF", "1F2937", "1F4E8C", "EAF0F8"),
+    "slate": ("Деловая (графит)", "1E2430", "EEF1F5", "5B9BD5", "2B3342"),
+    "mono": ("Минимализм (чёрно-белая)", "FFFFFF", "111111", "000000", "EFEFEF"),
+    "ocean": ("Океан (бирюзовая)", "062C33", "E6FAFC", "2EC4D6", "0C4350"),
+    "green": ("Зелёная", "0C2A1E", "E9FFF3", "4ADE80", "14412F"),
+    "blue": ("Синяя", "0B1F3A", "EAF2FF", "5AA9FF", "13315C"),
+    "sunset": ("Закат (оранжевая)", "2B1408", "FFF1E6", "FB923C", "45230F"),
+    "red": ("Красная", "2A0C10", "FFEDEE", "F87171", "451419"),
+    "gold": ("Чёрно-золотая", "0B0B0B", "F5F0E1", "D4AF37", "1C1A14"),
+    "light": ("Светлая (фиолетовый акцент)", "FFFFFF", "1F2937", "6D28D9", "EEF0F6"),
+    "purple": ("Тёмно-фиолетовая", "140A2E", "F3EEFF", "A78BFA", "241545"),
 }
+DEFAULT_THEME = "classic"
+
+
+def bgdark(theme: str) -> bool:
+    bg = THEMES.get(theme, THEMES[DEFAULT_THEME])[1]
+    return sum(int(bg[i:i + 2], 16) for i in (0, 2, 4)) < 384
 
 
 def _rgb(h: str):
     from pptx.dml.color import RGBColor
     return RGBColor(int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+
+def _cover_16x9(photo: bytes) -> bytes | None:
+    """Обрезка и сжатие фото под формат слайда 16:9."""
+    try:
+        from PIL import Image, ImageOps
+        im = ImageOps.exif_transpose(Image.open(io.BytesIO(photo))).convert("RGB")
+        im = ImageOps.fit(im, (1600, 900), Image.LANCZOS)
+        out = io.BytesIO()
+        im.save(out, "JPEG", quality=85)
+        return out.getvalue()
+    except Exception:
+        return None
 
 
 def _fit_image(photo: bytes, box_w: float, box_h: float):
@@ -164,7 +188,8 @@ def _fit_image(photo: bytes, box_w: float, box_h: float):
     return w * k, h * k
 
 
-def build_pptx(data: dict, theme: str = "purple", photos: list | None = None) -> bytes:
+def build_pptx(data: dict, theme: str = DEFAULT_THEME, photos: list | None = None,
+               bg_photo: bytes | None = None) -> bytes:
     """data: {title, subtitle, slides:[{title, bullets, layout, photo, image}]}.
     layout: text | image_right | image_left | full_image. photo — номер фото пользователя (с 0)
     или image — картинка, созданная ИИ (bytes в словаре slide['image_bytes'])."""
@@ -172,17 +197,31 @@ def build_pptx(data: dict, theme: str = "purple", photos: list | None = None) ->
     from pptx.enum.shapes import MSO_SHAPE
     from pptx.util import Inches, Pt
 
-    _, bg, fg, ac, card = THEMES.get(theme, THEMES["purple"])
+    _, bg, fg, ac, card = THEMES.get(theme, THEMES[DEFAULT_THEME])
     BG, FG, AC, CARD = _rgb(bg), _rgb(fg), _rgb(ac), _rgb(card)
     photos = photos or []
+    bg_blob = _cover_16x9(bg_photo) if bg_photo else None
     prs = Presentation()
     prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
     blank = prs.slide_layouts[6]
+
+    page = [0]
 
     def new_slide():
         s = prs.slides.add_slide(blank)
         s.background.fill.solid()
         s.background.fill.fore_color.rgb = BG
+        page[0] += 1
+        if bg_blob:   # своё фото на фон + полупрозрачная подложка цвета темы, чтобы текст читался
+            s.shapes.add_picture(io.BytesIO(bg_blob), 0, 0, prs.slide_width, prs.slide_height)
+            veil = s.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, 0, prs.slide_width, prs.slide_height)
+            veil.fill.solid()
+            veil.fill.fore_color.rgb = BG
+            veil.line.fill.background()
+            from lxml import etree
+            from pptx.oxml.ns import qn
+            clr = veil._element.spPr.find(qn("a:solidFill"))[0]
+            etree.SubElement(clr, qn("a:alpha")).set("val", "62000")
         return s
 
     def rect(s, x, y, w, h, color):
@@ -245,19 +284,20 @@ def build_pptx(data: dict, theme: str = "purple", photos: list | None = None) ->
         text(s, 1.1, 0.45, 11.4, 1.1, [head], 34, AC, bold=True)
         size = 24 if sum(map(len, bullets)) < 450 else 20
         text(s, 1.1, 1.8, 11.4, 5.2, [f"•  {b}" for b in bullets], size, FG, gap=12)
+        text(s, 12.2, 6.95, 0.9, 0.4, [str(page[0])], 12, AC)
     buf = io.BytesIO()
     prs.save(buf)
     return buf.getvalue()
 
 
-def build_docx(data: dict, theme: str = "purple") -> bytes:
+def build_docx(data: dict, theme: str = DEFAULT_THEME) -> bytes:
     from docx import Document
     from docx.shared import RGBColor
 
-    _, _, _, ac, _ = THEMES.get(theme, THEMES["purple"])
+    _, _, _, ac, _ = THEMES.get(theme, THEMES[DEFAULT_THEME])
     accent = RGBColor(int(ac[0:2], 16), int(ac[2:4], 16), int(ac[4:6], 16))
-    if theme == "light":
-        accent = RGBColor(0x6D, 0x28, 0xD9)
+    if bgdark(theme) is False and theme in ("mono",):
+        accent = RGBColor(0, 0, 0)
     d = Document()
 
     def heading(text, level):
@@ -278,14 +318,14 @@ def build_docx(data: dict, theme: str = "purple") -> bytes:
     return buf.getvalue()
 
 
-def build_xlsx(data: dict, theme: str = "purple") -> bytes:
+def build_xlsx(data: dict, theme: str = DEFAULT_THEME) -> bytes:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
 
-    _, bg, fg, ac, _ = THEMES.get(theme, THEMES["purple"])
-    head_fill = ac if theme != "light" else "6D28D9"
-    head_font = "FFFFFF" if theme not in ("gold", "green") else "111111"
+    _, bg, fg, ac, _ = THEMES.get(theme, THEMES[DEFAULT_THEME])
+    head_fill = ac
+    head_font = "FFFFFF" if theme in ("classic", "mono", "light", "slate", "purple", "red") else "111111"
     wb, first = Workbook(), True
     for sh in (data.get("sheets") or [])[:5]:
         ws = wb.active if first else wb.create_sheet()

@@ -30,6 +30,7 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_applicati
 import helpers as H
 import f_chat
 import f_create
+import f_profile
 import f_study
 import f_tools
 import nav
@@ -113,6 +114,8 @@ CREATE TABLE IF NOT EXISTS stats(day TEXT, kind TEXT, n INTEGER DEFAULT 0, PRIMA
 CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, text TEXT, ts TEXT);
 CREATE TABLE IF NOT EXISTS reminders(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, due INTEGER,
     text TEXT, done INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS solutions(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, subject TEXT,
+    task TEXT, answer TEXT, ts TEXT);
 CREATE TABLE IF NOT EXISTS mistakes(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, subject TEXT,
     q TEXT, correct TEXT, why TEXT);
 """)
@@ -410,28 +413,67 @@ async def refresh_models() -> str:
         p = item.split("|")
         if len(p) == 4:
             found[p[0].strip()] = (p[1].strip(), p[2].strip(), p[3].strip())
-    if found:
-        AVAILABLE = found
-    # быстрые модели для служебных задач: сначала мелкие, потом остальные
+    # служебные списки строим по ВСЕМ моделям Groq (быстрые для мелких задач, зрячие для фото)
     groq_ids = [v[1] for v in found.values() if v[0] == "groq"]
     ordered = sorted(groq_ids, key=lambda i: (not is_small(i), size_hint(i)))
     if FAST_MODEL:
         ordered.insert(0, FAST_MODEL)
-    fast = [("groq", i) for i in ordered]
-    fast += [(v[0], v[1]) for v in found.values() if v[0] == "gemini" and is_small(v[1])]
-    FAST_LIST = fast or FAST_LIST
+    FAST_LIST = [("groq", i) for i in ordered] + [(v[0], v[1]) for v in found.values()
+                                                   if v[0] == "gemini" and is_small(v[1])] or FAST_LIST
     vis = [i for i in groq_ids if any(h in i.lower() for h in VISION_HINTS)]
     if VISION_MODEL and VISION_MODEL not in vis:
         vis.insert(0, VISION_MODEL)
     VISION_LIST = vis or VISION_LIST
-    REASONERS = [k for k, v in found.items() if family_of(v[1])[0] in ("deepseek", "gptoss", "qwen")
-                 or "pro" in v[1] or "reason" in v[1]]
-    pref = next((k for k, v in found.items() if v[0] == "groq" and "llama" in v[1] and "70b" in v[1]), None)
-    pref = pref or next((k for k, v in found.items() if v[0] == "groq" and not is_small(v[1])), None)
-    DEFAULT_MODEL = pref or next(iter(found), "")
-    log.info("Модели: %s | быстрые: %s | vision: %s | ошибки: %s", [v[1] for v in found.values()],
+    # пользователю показываем только лучшие модели каждого семейства
+    best = curate(found)
+    if best:
+        AVAILABLE = best
+    REASONERS = sorted((k for k, v in AVAILABLE.items() if family_of(v[1])[0] in ("gptoss", "deepseek", "qwen")
+                        or "pro" in v[1] or "reason" in v[1]), key=lambda k: rank(AVAILABLE[k][1]))
+    DEFAULT_MODEL = min(AVAILABLE, key=lambda k: rank(AVAILABLE[k][1])) if AVAILABLE else ""
+    log.info("Модели (показаны): %s | быстрые: %s | vision: %s | ошибки: %s", [v[1] for v in AVAILABLE.values()],
              FAST_LIST[:3], VISION_LIST, errors)
-    return "\n".join(f"• {v[2]} — {v[1]}" for v in found.values()) or "Нет моделей (проверь ключи API)."
+    return "\n".join(f"• {v[2]} — {v[1]}" for v in AVAILABLE.values()) or "Нет моделей (проверь ключи API)."
+
+
+def quality(mid: str) -> int:
+    low = mid.lower()
+    if "maverick" in low:
+        return 120
+    if "scout" in low:
+        return 60
+    if "pro" in low and "gemini" in low:
+        return 200
+    if "reasoner" in low:
+        return 150
+    return size_hint(mid)
+
+
+PREFER = ("gpt-oss", "deepseek", "gemini", "qwen", "llama", "kimi")   # порядок надёжности для умолчания и запасных
+
+
+def rank(mid: str) -> tuple:
+    low = mid.lower()
+    fam = next((i for i, p in enumerate(PREFER) if p in low), len(PREFER))
+    if "gemini" in low and "pro" in low:
+        fam = 0.5      # pro-версия Gemini — одна из сильнейших
+    return (fam, -quality(mid))
+
+
+def curate(found: dict) -> dict:
+    """Оставляет по одной лучшей модели на семейство (крупнейшую), без мелких «быстрых» версий."""
+    by_fam: dict[tuple, tuple] = {}
+    for k, v in found.items():
+        if v[0] == "openrouter" or k in {x.split("|")[0].strip() for x in EXTRA_RAW}:
+            by_fam[(k,)] = (k, v)          # вручную добавленные — оставляем как есть
+            continue
+        fam = (v[0], family_of(v[1])[0], "pro" if "pro" in v[1] and v[0] == "gemini" else "")
+        if fam not in by_fam or quality(v[1]) > quality(by_fam[fam][1][1]):
+            by_fam[fam] = (k, v)
+    picked = {k: v for k, v in by_fam.values() if quality(v[1]) >= 30 or v[0] == "gemini"}
+    picked = picked or {k: v for k, v in by_fam.values()}
+    ordered = sorted(picked.items(), key=lambda kv: rank(kv[1][1]))
+    return {k: (v[0], v[1], model_label(v[0], v[1]).replace(" ⚡", "")) for k, v in ordered[:6]}
 
 
 def pick_model(u, mk: str | None = None) -> tuple[str, str, str]:
@@ -442,14 +484,23 @@ def pick_model(u, mk: str | None = None) -> tuple[str, str, str]:
 
 
 async def ask(u, messages: list, mk: str | None = None, deep: bool = False, **kw) -> str:
-    """Запрос к модели пользователя; если модель пропала у провайдера — пробуем быструю запасную."""
-    prov, model_id, _ = pick_model(u, mk)
-    try:
-        return await PROV[prov].chat(model_id, messages, deep=deep, **kw)
-    except LLMError as e:
-        if e.kind != "model":
-            raise
-    return await fast_chat(messages, **kw)
+    """Запрос к выбранной модели; при сбое (модель пропала, лимит, ошибка) автоматически пробуем другие —
+    сначала остальные лучшие модели, затем быстрые запасные. Пользователь не видит перебоев."""
+    first = pick_model(u, mk)
+    chain = [first] + [v for v in AVAILABLE.values() if v[:2] != first[:2]] + \
+            [(p, m, m) for p, m in FAST_LIST if (p, m) != first[:2] and (p, m) not in {x[:2] for x in AVAILABLE.values()}]
+    last: LLMError | None = None
+    for prov, model_id, _ in chain[:7]:
+        if prov not in PROV:
+            continue
+        try:
+            return await PROV[prov].chat(model_id, messages, deep=deep, **kw)
+        except LLMError as e:
+            last = e
+            log.warning("модель %s не ответила (%s), пробую следующую", model_id, e.kind)
+            if e.kind == "toolarge":
+                raise
+    raise last or LLMError("🤖 Нейросети пока не подключились. Попробуй через минуту.", "model")
 
 
 async def fast_chat(messages: list, **kw) -> str:
@@ -462,7 +513,7 @@ async def fast_chat(messages: list, **kw) -> str:
             return await PROV[prov].chat(mid, messages, **kw)
         except LLMError as e:
             last = e
-            if e.kind not in ("model", "rate"):
+            if e.kind == "toolarge":
                 raise
     raise last or LLMError("🤖 Нейросети пока не подключились. Попробуй через минуту.", "model")
 
@@ -567,21 +618,21 @@ async def quiet(coro):
         pass
 
 
-WELCOME = ("<b>Добро пожаловать в AI 914!</b> 👋\n\n"
+WELCOME = ("<b>AI 914</b>\n\n"
            "Твой персональный ИИ-ассистент с памятью, генерацией и многими полезными функциями.\n"
-           "В каждом разделе есть подсказка, что там внутри.\n\n"
+           "В каждом разделе есть подсказка, что там внутри. Заполни «Анкету» в Кабинете — тогда ответы будут точнее.\n\n"
            "Выбери, что хочешь сделать:")
 _banner_id: str | None = None
 
 
 def menu_kb() -> InlineKeyboardMarkup:
     return kb(
-        [btn("🟣 Чат с ИИ", "n:chat"), btn("💜 Учёба", "n:study")],
-        [btn("🔮 Создание", "n:create"), btn("🟣 Файлы и фото", "m:files")],
-        [btn("💜 Интернет", "n:web"), btn("🔮 Инструменты", "n:tools")],
-        [btn("🟣 Развлечения", "n:fun"), btn("💜 Планы", "n:plans")],
-        [btn("🔮 Работа", "n:work"), btn("🟣 Память", "m:mem")],
-        [btn("💜 Кабинет", "m:prof"), btn("🔮 Настройки", "m:set")])
+        [btn("Чат с ИИ", "n:chat"), btn("Учёба", "n:study")],
+        [btn("Создание", "n:create"), btn("Файлы и фото", "m:files")],
+        [btn("Интернет", "n:web"), btn("Инструменты", "n:tools")],
+        [btn("Развлечения", "n:fun"), btn("Планы", "n:plans")],
+        [btn("Работа", "n:work"), btn("Память", "m:mem")],
+        [btn("Кабинет", "m:prof"), btn("Настройки", "m:set")])
 
 
 async def send_welcome(message: Message):
@@ -608,7 +659,7 @@ def texts_view() -> tuple:
 
 def settings_view(u) -> tuple:
     cur = u["model"] if u["model"] in AVAILABLE else DEFAULT_MODEL
-    rows = [[btn(("✅ " if k == cur else "🔮 ") + v[2], f"set:model:{k}")] for k, v in AVAILABLE.items()]
+    rows = [[btn(("✅ " if k == cur else "") + v[2], f"set:model:{k}")] for k, v in AVAILABLE.items()]
     rows.append([btn(("✅ " if u["style"] == k else "") + t, f"set:style:{k}")
                  for k, t in (("short", "Кратко"), ("normal", "Обычно"), ("long", "Подробно"))])
     rows.append([btn(("✅ " if u["lang"] == k else "") + t, f"set:lang:{k}")
@@ -624,7 +675,7 @@ def limits_text(u) -> str:
     else:
         used, lim = used_today(u), limit_for(u)
         filled = round(10 * used / lim) if lim else 10
-        body = (f"{'🟣' * filled}{'⚫' * (10 - filled)}\n"
+        body = (f"{'█' * filled}{'░' * (10 - filled)}\n"
                 f"Использовано: <b>{used}</b> из <b>{lim}</b>\nОсталось: <b>{remaining(u)}</b>\n"
                 f"⏳ Сброс через: <b>{reset_in()}</b>")
     return f"📊 <b>Лимиты и использование</b>\n\n{body}\n\n📈 Всего запросов: <b>{u['total']}</b>"
@@ -633,14 +684,18 @@ def limits_text(u) -> str:
 def profile_view(u) -> tuple:
     facts = len(get_facts(u["id"]))
     style = {"short": "кратко", "normal": "обычно", "long": "подробно"}.get(u["style"], "")
-    text = (f"👤 <b>Мой профиль</b>\n\n🆔 <code>{u['id']}</code>\n📛 Имя: <b>{html.escape(u['name'] or '—')}</b>\n"
+    nick = pget(u["id"], "nick") or u["name"] or "—"
+    age = pget(u["id"], "age")
+    text = (f"👤 <b>Мой профиль</b>\n\n🆔 <code>{u['id']}</code>\n📛 Обращение: <b>{html.escape(str(nick))}</b>"
+            f"{f' · возраст: <b>{age}</b>' if age else ''}\n"
             f"🎫 Тариф: <b>{'Free' if u['plan'] == 'free' else html.escape(u['plan'])}</b>\n"
             f"🤖 Модель: <b>{html.escape(pick_model(u)[2])}</b>\n🎛 Стиль: {style} · язык: {u['lang']}\n"
             f"🧠 Память: {'вкл' if u['mem_on'] else 'выкл'} ({facts} фактов)\n"
             f"📅 С нами с: {u['joined'] or '—'}\n\n" + limits_text(u).split("\n\n", 1)[1])
-    rows = [[btn("🟣 Лимиты", "m:lim"), btn("💜 История", "h:show")],
-            [btn("🔮 Память", "m:mem"), btn("🟣 Настройки", "m:set")],
-            [btn("💜 Награда дня", "pl:reward"), btn("🔮 Отзыв", "m:fb")]]
+    rows = [[btn("Анкета (имя, возраст, интересы)", "pf:home")],
+            [btn("Лимиты", "m:lim"), btn("История", "h:show")],
+            [btn("Память", "m:mem"), btn("Настройки", "m:set")],
+            [btn("Награда дня", "pl:reward"), btn("Отзыв", "m:fb")]]
     if is_admin(u["id"]):
         rows.append([btn("🛠 Админка", "ad:home")])
     return text, kb(*rows, [HOME])
@@ -690,6 +745,19 @@ STATUS = {"chat": "💭 Думаю…", "img": "🎨 Рисую…", "doc": "�
 TASKS: dict[int, asyncio.Task] = {}
 
 
+_LAST_ALERT: dict[str, float] = {}
+
+
+async def notify_admins(bot: Bot, text: str):
+    """Сообщение администраторам об ошибке (не чаще раза в 10 минут на один и тот же текст)."""
+    key = text[:60]
+    if time.time() - _LAST_ALERT.get(key, 0) < 600:
+        return
+    _LAST_ALERT[key] = time.time()
+    for a in ADMIN_IDS:
+        await quiet(bot.send_message(a, f"⚠️ {html.escape(text)}"))
+
+
 async def run_job(message: Message, uid: int, factory, label: str = STATUS["chat"]):
     if uid in TASKS:
         return await message.answer("⏳ Я ещё занят прошлым запросом. Подожди немного или нажми «Отмена».")
@@ -704,8 +772,9 @@ async def run_job(message: Message, uid: int, factory, label: str = STATUS["chat
         return await quiet(status.edit_text("❌ Отменено.", reply_markup=None))
     except LLMError as e:
         return await quiet(status.edit_text(e.user_msg, reply_markup=None))
-    except Exception:
+    except Exception as e:
         log.exception("job failed")
+        await notify_admins(message.bot, f"Ошибка у пользователя {uid}: {type(e).__name__}: {str(e)[:300]}")
         return await quiet(status.edit_text("⚠️ Что-то пошло не так. Попробуй ещё раз.", reply_markup=None))
     finally:
         TASKS.pop(uid, None)
@@ -785,7 +854,7 @@ async def vision_text(uid: int, image_b64: str, prompt: str, extra: str = "", ma
             return await PROV[prov].chat(model, [{"role": "user", "content": content}], max_tokens=max_tokens)
         except LLMError as e:
             last = e
-            if e.kind not in ("model", "rate"):
+            if e.kind == "toolarge":
                 raise
     raise last or LLMError("👀 Не получилось разобрать фото.", "model")
 
@@ -911,7 +980,7 @@ async def dispatch_text(message: Message, text: str, uid: int | None = None, nam
 
 # ====================== ХЕНДЛЕРЫ ======================
 router = Router()
-SLOW = "🐢 Не так быстро, пожалуйста — я не успеваю."
+SLOW = "Слишком часто. Подожди секунду и повтори."
 
 
 @router.message(CommandStart())
@@ -940,7 +1009,7 @@ async def cmd_profile(message: Message):
 @router.message(Command("model"))
 async def cmd_model(message: Message):
     set_mode(message.from_user.id, "chat")
-    await message.answer("🤖 Выбор нейросети — в разделе «Чат с ИИ».", reply_markup=kb([btn("🟣 Открыть", "n:chat")], [HOME]))
+    await message.answer("🤖 Выбор нейросети — в разделе «Чат с ИИ».", reply_markup=kb([btn("Открыть", "n:chat")], [HOME]))
 
 
 @router.message(Command("limits"))
@@ -1215,7 +1284,9 @@ async def on_document(message: Message):
     size = f"{len(text):,}".replace(",", " ")
     await message.answer(f"✅ Файл «{html.escape(name)}» принят ({size} символов).\n"
                          "Задай вопрос по нему или нажми кнопку.",
-                         reply_markup=kb([btn("📝 Краткое содержание", "f:sum")], [HOME]))
+                         reply_markup=kb([btn("Краткое содержание", "f:sum"), btn("Тест по файлу", "f:quiz")],
+                                         [btn("Презентация по файлу", "f:ppt"), btn("Таблица по файлу", "f:xlsx")],
+                                         [HOME]))
 
 
 @router.message(F.voice)
@@ -1290,12 +1361,12 @@ async def main():
         PROV["deepseek"] = LLM("deepseek", "https://api.deepseek.com", DEEPSEEK_KEY, http)
     await refresh_models()
     me = sys.modules[__name__]
-    for mod in (f_chat, f_study, f_create, f_tools, nav):
+    for mod in (f_chat, f_study, f_create, f_tools, f_profile, nav):
         mod.setup(me)
 
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
-    for mod in (f_chat, f_study, f_create, f_tools, nav):
+    for mod in (f_chat, f_study, f_create, f_tools, f_profile, nav):
         dp.include_router(mod.router)
     dp.include_router(router)
     await bot.set_my_commands([

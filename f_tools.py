@@ -565,7 +565,7 @@ async def claim_reward(uid: int) -> str:
     cur = u["bonus"] if u["bonus_day"] == today else 0
     B.set_user(uid, streak=streak, last_reward=today, bonus=cur + amount, bonus_day=today)
     return (f"🎁 <b>Награда получена!</b>\n+<b>{amount}</b> запросов на сегодня\n"
-            f"🔥 Серия: <b>{streak}</b> дн. подряд\n<i>Бонус действует до конца суток, дальше растёт с серией (макс. +15).</i>")
+            f"Серия: <b>{streak}</b> дн. подряд\n<i>Бонус действует до конца суток, дальше растёт с серией (макс. +15).</i>")
 
 
 @router.callback_query(F.data.startswith(("tl:", "fn:", "pl:")))
@@ -582,10 +582,10 @@ async def on_tools(cq: CallbackQuery):
             return await msg.answer(START[act], reply_markup=back)
         if act == "pwd":
             return await msg.answer("🔐 <b>Генератор паролей</b>\nВыбери длину. Пароль создаётся случайно и нигде не хранится.",
-                                    reply_markup=B.kb([B.btn("🔮 12", "tl:pw:12:0"), B.btn("🔮 16", "tl:pw:16:0"),
-                                                       B.btn("🔮 24", "tl:pw:24:0")],
-                                                      [B.btn("💜 12 + символы", "tl:pw:12:1"), B.btn("💜 16 + символы", "tl:pw:16:1"),
-                                                       B.btn("💜 24 + символы", "tl:pw:24:1")], [B.HOME]))
+                                    reply_markup=B.kb([B.btn("12", "tl:pw:12:0"), B.btn("16", "tl:pw:16:0"),
+                                                       B.btn("24", "tl:pw:24:0")],
+                                                      [B.btn("12 + символы", "tl:pw:12:1"), B.btn("16 + символы", "tl:pw:16:1"),
+                                                       B.btn("24 + символы", "tl:pw:24:1")], [B.HOME]))
         if act == "pw":
             p = pw(int(rest[0]), rest[1] == "1")
             return await msg.answer(f"🔐 <code>{html.escape(p)}</code>\n<i>Нажми на пароль, чтобы скопировать.</i>",
@@ -620,14 +620,14 @@ async def on_tools(cq: CallbackQuery):
             await msg.answer_dice(emoji="🎲")
             return await msg.answer("🎲 Бросай ещё!", reply_markup=B.kb([B.btn("🔁 Ещё", "fn:dice"), B.HOME]))
         if act == "ball":
-            return await msg.answer(f"🎱 Загадай вопрос и нажми кнопку…\n\n🔮 <b>{random.choice(BALL)}</b>",
+            return await msg.answer(f"🎱 Загадай вопрос и нажми кнопку…\n\n<b>{random.choice(BALL)}</b>",
                                     reply_markup=B.kb([B.btn("🔁 Спросить снова", "fn:ball"), B.HOME]))
         if act == "choice":
             B.set_mode(uid, "tl:choice")
             return await msg.answer(START["choice"], reply_markup=back)
         if act == "horo":
-            rows = [[B.btn("🔮 " + s, f"fn:sign:{i}") for i, s in enumerate(SIGNS) if i // 3 == r] for r in range(4)]
-            return await msg.answer("🔮 <b>Гороскоп</b>\nВыбери знак. Это развлечение, а не прогноз.",
+            rows = [[B.btn("" + s, f"fn:sign:{i}") for i, s in enumerate(SIGNS) if i // 3 == r] for r in range(4)]
+            return await msg.answer("<b>Гороскоп</b>\nВыбери знак. Это развлечение, а не прогноз.",
                                     reply_markup=B.kb(*rows, [B.HOME]))
         quick = {
             "sign": lambda: ("Составь шуточный гороскоп на сегодня для знака «%s»: любовь, работа/учёба, совет дня. "
@@ -644,4 +644,4 @@ async def on_tools(cq: CallbackQuery):
         if act == "quiz":
             from f_study import start_quiz
             return await B.run_job(msg, uid, lambda: start_quiz(msg, uid, "общие знания: интересные вопросы из разных областей",
-                                                                B.pget(uid, "hw_cls", 9), "", 5, "quiz"), B.STATUS["chat"])
+                                                                (B.pget(uid, "hw_cls", 9) or 9), "", 5, "quiz"), B.STATUS["chat"])

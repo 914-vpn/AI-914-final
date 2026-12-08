@@ -30,10 +30,10 @@ CARDS = {
 }
 
 PERSONAS = {
-    "default": ("🟣 Обычный", ""),
-    "teacher": ("🔮 Строгий учитель", "Говори как строгий, но справедливый учитель: требуй точности, указывай "
+    "default": ("Обычный", ""),
+    "teacher": ("Строгий учитель", "Говори как строгий, но справедливый учитель: требуй точности, указывай "
                                       "на ошибки прямо, задавай наводящие вопросы, хвали только за дело."),
-    "friend": ("💜 Друг", "Говори как близкий друг: тепло, просто, на «ты», с лёгким юмором, без канцелярита."),
+    "friend": ("Друг", "Говори как близкий друг: тепло, просто, на «ты», с лёгким юмором, без канцелярита."),
     "translator": ("🌐 Переводчик", "Ты профессиональный переводчик: переводи текст пользователя (рус↔англ, "
                                     "если язык не указан), сохраняя стиль; в конце — короткие пояснения к сложным местам."),
     "coder": ("💻 Программист", "Ты старший разработчик: давай рабочий код, кратко объясняй решения, "
@@ -71,11 +71,11 @@ def home_view(u) -> tuple:
             "💡 <i>Просто пиши вопрос или присылай голосовое 🎙. «Другой ответ» — перегенерирует, "
             "«Озвучить» — читает ответ вслух. «запомни: …» — сохраню в память.</i>")
     kbd = B.kb(
-        [B.btn(("✅ " if sub == "talk" else "🟣 ") + "Разговор", "ch:sub:talk"),
-         B.btn(("✅ " if sub == "search" else "🟣 ") + "С поиском", "ch:sub:search")],
-        [B.btn("💜 Выбрать модель", "ch:models"), B.btn("🔮 Характер", "ch:persona")],
-        [B.btn(("✅ " if deep else "🟣 ") + "Глубокое мышление", "ch:deep"),
-         B.btn(("✅ " if voice else "💜 ") + "Озвучка ответов", "ch:voice")],
+        [B.btn(("✅ " if sub == "talk" else "") + "Разговор", "ch:sub:talk"),
+         B.btn(("✅ " if sub == "search" else "") + "С поиском", "ch:sub:search")],
+        [B.btn("Выбрать модель", "ch:models"), B.btn("Характер", "ch:persona")],
+        [B.btn(("✅ " if deep else "") + "Глубокое мышление", "ch:deep"),
+         B.btn(("✅ " if voice else "") + "Озвучка ответов", "ch:voice")],
         [B.HOME])
     return text, kbd
 
@@ -84,7 +84,7 @@ def models_view(u) -> tuple:
     cur = u["model"] if u["model"] in B.AVAILABLE else B.DEFAULT_MODEL
     rows = []
     for k, v in B.AVAILABLE.items():
-        rows.append([B.btn(("✅ " if k == cur else "🔮 ") + v[2], f"ch:pick:{k}"), B.btn("ℹ️", f"ch:info:{k}")])
+        rows.append([B.btn(("✅ " if k == cur else "") + v[2], f"ch:pick:{k}"), B.btn("ℹ️", f"ch:info:{k}")])
     rows.append([B.btn("⬅️ Назад", "n:chat"), B.HOME])
     text = ("🤖 <b>Выбор модели</b>\nНажми на название — выбрать, на ℹ️ — узнать, для чего модель лучше.\n"
             f"Доступно сейчас: <b>{len(B.AVAILABLE)}</b>")
@@ -210,7 +210,7 @@ async def on_chat(cq: CallbackQuery):
         return await cq.message.answer(
             f"ℹ️ <b>{html.escape(label)}</b>\n<i>Семейство: {html.escape(title)}</i>\n\n{html.escape(desc)}\n\n"
             f"Провайдер: {html.escape(prov)}\nID: <code>{html.escape(mid)}</code>",
-            reply_markup=B.kb([B.btn("🔮 Выбрать", f"ch:pick:{parts[2]}"), B.btn("⬅️ К моделям", "ch:models")]))
+            reply_markup=B.kb([B.btn("Выбрать", f"ch:pick:{parts[2]}"), B.btn("⬅️ К моделям", "ch:models")]))
     if act == "regen":
         await cq.answer()
         if B.flood(uid):
